@@ -1045,6 +1045,7 @@ header {
 }
 /* .welcome 은 가장 긴 줄에 맞춰 폭이 정해진다. 판매자 줄은 그 폭을 늘리지 않고 따라만 간다. */
 .welcome-seller { margin-top: 4px; width: 0; min-width: 100%; }
+.welcome-login + .welcome-seller { margin-top: 14px; }
 .token-seller.seller-line { justify-content: flex-start; margin-top: 8px; font-size: 11px; }
 
 .welcome-login {

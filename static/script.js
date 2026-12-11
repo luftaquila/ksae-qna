@@ -923,12 +923,13 @@ function showWelcome() {
       </div>
       <div class="welcome-warn">LLM은 실수하거나 잘못된 정보를 제공할 수 있으며, AI 답변은 차량검차 시 근거자료로 사용할 수 없습니다.</div>
       <div class="welcome-contact">문의: <a href="mailto:mail@luftaquila.io">mail@luftaquila.io</a> · <a href="/policy">이용약관 · 환불규정</a></div>
-      <div class="welcome-seller"></div>
       ${loginHtml}
+      <div class="welcome-seller"></div>
     </div>
   `;
   renderWelcomePricing();
-  // 이메일은 바로 위 문의 줄에 있다.
+  // 맨 아래 바닥글 자리에 둔다. 로그인 버튼을 밀어내지 않게 로그인 안내보다 뒤다.
+  // 이메일은 위의 문의 줄에 있다.
   renderSellerLine(chat.querySelector(".welcome-seller"), { withEmail: false });
 }
 
