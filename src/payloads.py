@@ -50,21 +50,23 @@ class QnaPayload(BasePayload):
 class RulesPayload(BasePayload):
     """``ksae-rules-*`` — competition rulebooks. Discriminated by ``source_type == "rules"``.
 
-    One collection per competition × document type × year
-    (``src/rules_registry.py``); the fields are ``RULES_2026_PAYLOAD_FIELDS``
-    in ``main.py``.
+    J_rule PDFs: one collection per competition × document type × year
+    (``src/rules_registry.py``), fields ``RULES_2026_PAYLOAD_FIELDS`` in ``main.py``.
+    fsk-rules rulebook: one collection per year (``src/fsk_rules_chunker.py``),
+    fields ``RULES_FSK_PAYLOAD_FIELDS``; it is one document, so it has no
+    ``document_type``, and no J_rule post.
     """
 
     source_type: Literal["rules"]
     source_version: str
-    source_post_id: str    # KSAE J_rule post number
+    source_post_id: NotRequired[str]    # KSAE J_rule post number
     source_key: str
     source_file: str
-    source_filename: str
+    source_filename: NotRequired[str]
     source_url: str
     source_title: str
-    competition: str       # rules_registry.COMPETITION_KEYS
-    document_type: str     # rules_registry.DOCUMENT_TYPES
+    competition: str                    # rules_registry.COMPETITION_KEYS
+    document_type: NotRequired[str]     # rules_registry.DOCUMENT_TYPES
     year: str
     chapter: str
     chapter_num: int | str

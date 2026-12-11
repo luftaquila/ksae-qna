@@ -310,6 +310,14 @@ Incremental 모드는 기존 posts.json과 비교하여 신규만 처리.
 - 모든 청크에 `[분야] 장 > 절` / `[주제] ...` 문맥 머리말을 붙여 단독으로 읽히게 한다
 - 분할은 **줄 경계 우선**. 줄 내부를 자르면 `결론:` 같은 라벨이 값과 분리된다
 
+`rules-fsk`는 luftaquila/fsk-rules 규정집을 올린다(`src/fsk_rules_chunker.py`). 원문 `rules.md`는
+조항을 라벨(`\ref{…}`)로 가리키고 번호는 fsk-rules 빌드만 매기므로, **웹 빌드(`node tools/web.ts <폴더>`)
+HTML을 읽는다.** h3 절마다 조항(h4)을 통째로 묶고, 한 조항이 상한을 넘을 때만 줄 경계에서 자른다
+(이어지는 조각은 `<조항 번호> (이어짐)`으로 시작). `[2028년 도입]` 인용문은 줄마다 표시를 붙여
+잘려도 아직 시행 전임이 남는다. 규정집은 문서 하나라 연도마다 컬렉션 하나(`collection_name`)이고
+`document_type`이 없다. 2027 규정(`2027-preview-1`)이 `ksae-rules-formula-2027-v2`에 있지만
+`COLLECTION_REGISTRY`에 없어서 검색에는 연결되지 않았다
+
 ### Frontend
 
 바닐라 JS (`static/`). SSE via `fetch` + `ReadableStream`. marked.js로 마크다운 렌더링. CSS 변수 기반 라이트/다크 테마.

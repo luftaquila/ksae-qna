@@ -138,6 +138,24 @@ python main.py rules-2026-upload --year 2026 --recreate  # 분류 컬렉션별 �
 
 규정 임베딩 생성·비교 방법은 `docs/rules-embedding-workflow.md` 를 참고하세요.
 
+### fsk-rules 규정집
+
+[luftaquila/fsk-rules](https://github.com/luftaquila/fsk-rules)의 Formula Student Korea 규정집을 올립니다.
+조항 번호(`T 3.2.1`)는 fsk-rules 빌드가 매기므로 Markdown 원문 대신 웹 빌드 결과를 읽습니다.
+
+```sh
+# fsk-rules 저장소: 올릴 릴리스 태그를 체크아웃하고 웹 빌드
+git checkout 2027-preview-1 && npm ci && node tools/web.ts /tmp/fsk-rules-web
+
+# 이 저장소: 청크 → 임베딩 → 업로드
+python main.py --qdrant-url https://vectordb.luftaquila.io:443 --qdrant-api-key "$QDRANT_API_KEY" \
+  rules-fsk --source /tmp/fsk-rules-web --tag 2027-preview-1 \
+  --source-url https://github.com/luftaquila/fsk-rules/releases/download/2027-preview-1/fsk-rules-2027-preview-1.pdf
+```
+
+규정집은 문서 하나라 연도마다 컬렉션 하나(`ksae-rules-formula-<연도>-v2`)로 올립니다.
+챗봇은 J_rule 규정 컬렉션만 검색하므로 이 컬렉션은 검색에 쓰이지 않습니다.
+
 ## MCP 서버
 
 Claude Desktop 등 MCP를 지원하는 AI 클라이언트에서 벡터 DB를 직접 검색할 수 있습니다.

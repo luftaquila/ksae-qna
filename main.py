@@ -579,5 +579,81 @@ def rules_2026(ctx: click.Context, year: str, manifest: str, raw_dir: str, chunk
     click.echo(f"rules-2026 pipeline completed in {elapsed:.1f}s")
 
 
+# ---------------------------------------------------------------------------
+# luftaquila/fsk-rules 규정집 — 웹 빌드 기반 파이프라인. 문서 하나라 연도마다 컬렉션 하나.
+# 서비스는 src/chat.py 의 COLLECTION_REGISTRY 컬렉션만 검색하므로 이 컬렉션은 검색에 쓰이지 않는다.
+# ---------------------------------------------------------------------------
+
+RULES_FSK_DIR = "data/processed/rules-fsk"
+RULES_FSK_PAYLOAD_FIELDS = (
+    "source_type",
+    "source_version",
+    "source_key",
+    "source_file",
+    "source_url",
+    "source_title",
+    "competition",
+    "year",
+    "chapter",
+    "chapter_num",
+    "section",
+    "section_num",
+)
+RULES_FSK_INDEX_FIELDS = ("year", "source_key", "chapter", "section")
+
+
+@cli.command("rules-fsk")
+@click.option("--source", required=True, help="fsk-rules 웹 빌드 폴더 (fsk-rules에서 node tools/web.ts <폴더>).")
+@click.option("--tag", required=True, help="웹 빌드를 만든 fsk-rules 릴리스 태그 (예: 2027-preview-1). 앞 네 자리가 규정 연도.")
+@click.option("--source-url", default="", help="청크마다 남길 출처 링크 (예: 릴리스 PDF 주소).")
+@click.option("--recreate", is_flag=True, default=False, help="컬렉션 재생성 후 업로드.")
+@click.pass_context
+def rules_fsk(ctx: click.Context, source: str, tag: str, source_url: str, recreate: bool) -> None:
+    """Chunk -> embed -> upload an fsk-rules rulebook into its year's collection."""
+    from src.embedder import embed_chunks
+    from src.fsk_rules_chunker import chunk_fsk_rules, collection_name
+    from src.uploader import upload_to_qdrant
+
+    total_start = time.time()
+    out_dir = Path(RULES_FSK_DIR) / tag
+    chunks_path = out_dir / "chunks.json"
+    embeddings_path = out_dir / "embeddings.npy"
+    _run_stage(
+        "rules-fsk-chunk",
+        chunk_fsk_rules,
+        web_dir=source,
+        output_path=chunks_path,
+        tag=tag,
+        source_url=source_url,
+    )
+    with open(chunks_path, "r", encoding="utf-8") as f:
+        year = str(json.load(f)[0]["year"])
+
+    _run_stage(
+        "rules-fsk-embed",
+        embed_chunks,
+        input_path=chunks_path,
+        output_path=embeddings_path,
+        batch_size=ctx.obj["batch_size"],
+        embed_url=ctx.obj["embed_url"],
+    )
+    _run_stage(
+        "rules-fsk-upload",
+        upload_to_qdrant,
+        chunks_path=chunks_path,
+        embeddings_path=embeddings_path,
+        qdrant_url=ctx.obj["qdrant_url"],
+        api_key=ctx.obj["qdrant_api_key"],
+        collection_name=collection_name(year),
+        recreate=recreate,
+        payload_fields=RULES_FSK_PAYLOAD_FIELDS,
+        index_fields=RULES_FSK_INDEX_FIELDS,
+        prune=True,
+    )
+
+    elapsed = time.time() - total_start
+    click.echo(f"rules-fsk pipeline completed in {elapsed:.1f}s")
+
+
 if __name__ == "__main__":
     cli()
