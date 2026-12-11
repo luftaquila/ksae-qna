@@ -1470,6 +1470,32 @@ def get_recent_messages(session_id: int, limit: int = 10) -> list[dict]:
     return [dict(r) for r in reversed(rows)]
 
 
+def get_history_messages(session_id: int, limit: int = 10) -> list[dict]:
+    """The conversation the model sees for the next question, ordered ASC.
+
+    Turns that failed or never finished are left out, question and all.  A
+    failed turn's assistant message is an error notice ("Gemini 서버가 일시적으로
+    과부하 상태입니다…"); in the history it reads as a previous answer and feeds
+    both the query rewrite and the next answer.  Messages saved before turns
+    were recorded have no turn id and stay.  A message whose turn id has no
+    row is a request that failed while recording its turn, and is left out.
+    """
+    conn = _get_conn()
+    rows = conn.execute(
+        """
+        SELECT m.* FROM messages m
+        LEFT JOIN chat_turns t ON t.id = m.turn_id
+        WHERE m.session_id = ?
+          AND (m.turn_id IS NULL OR t.status NOT IN ('error', 'pending'))
+        ORDER BY m.created_at DESC, m.id DESC
+        LIMIT ?
+        """,
+        (session_id, limit),
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in reversed(rows)]
+
+
 # ---------------------------------------------------------------------------
 # Admin queries
 # ---------------------------------------------------------------------------

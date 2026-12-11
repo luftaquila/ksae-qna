@@ -869,6 +869,8 @@
   white-space: nowrap;
 }
 
+.model-card-resolved.rerouted { color: var(--badge-low-color); }
+
 .toggle-switch {
   position: relative;
   display: inline-block;

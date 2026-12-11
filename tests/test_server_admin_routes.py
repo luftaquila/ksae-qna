@@ -190,3 +190,31 @@ def test_read_only_admin_views_answer(ids):
     assert _call("GET", "/api/admin/turns?date_from=12-01", ids["admin"]).status_code == 400
     assert _call("GET", "/api/admin/payments?status=bogus", ids["admin"]).status_code == 400
     assert _call("GET", "/api/admin/payments/NOPE", ids["admin"]).status_code == 404
+
+
+# Qdrant 를 재시작하거나 모델이 모두 꺼져도 로그인·결제 리턴·웹훅은 받아야 한다.
+# readiness 가 그것까지 묶으면 Service 에서 파드가 빠져 사이트 전체가 내려간다.
+def test_ready_depends_only_on_the_database(ids, monkeypatch):
+    def must_not_be_called():
+        raise AssertionError("/ready must not check Qdrant or models")
+
+    monkeypatch.setattr(server, "get_health_status", must_not_be_called)
+
+    ok = _call("GET", "/ready", ids["user"])
+    assert ok.status_code == 200
+    assert ok.json() == {"status": "ready", "database": True}
+
+    monkeypatch.setattr(server, "check_db_health", lambda: False)
+    down = _call("GET", "/ready", ids["user"])
+    assert down.status_code == 503
+    assert down.json()["status"] == "not_ready"
+
+
+# 부분 실패 턴은 기록에 남지만, 끝에 붙은 오류·중단 안내는 이전 답변의 일부가 아니다.
+def test_history_drops_status_notices_from_assistant_text():
+    partial = "부분 답변입니다.\n\n---\n*Gemini 서버가 일시적으로 과부하 상태입니다. 잠시 후 다시 시도해주세요.*"
+    truncated = "긴 답변\n\n---\n*답변이 길이 제한에 걸려 여기서 끊겼습니다.*\n\n---\n*오류*"
+
+    assert server._without_status_notices(partial) == "부분 답변입니다."
+    assert server._without_status_notices(truncated) == "긴 답변"
+    assert server._without_status_notices("표 아래 *강조*") == "표 아래 *강조*"

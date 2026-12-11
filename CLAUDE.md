@@ -30,7 +30,14 @@ docker compose up -d                  # Traefik 리버스 프록시
 
 # MCP 서버 (AI 클라이언트용, stdin/stdout JSON-RPC)
 python mcp_server.py
+
+# 답변 품질 평가 (Q&A 공식 답변 대비, Gemini 호출 3회/문항 — 무료 키면 --n 을 작게)
+# 저장된 질문은 100토큰에서 잘려 있어 원글을 게시판에서 받는다 (--offline 이면 안 받음)
+python bench/answer_eval.py --n 20 --since 2022-01-01 --out bench/output/eval.jsonl
 ```
+
+- `/ready`는 **DB만** 본다. Qdrant 나 모델까지 묶으면 Qdrant 재시작 한 번에 파드가 Service 에서
+  빠져 로그인·결제 리턴·웹훅까지 막힌다. Qdrant·모델 상태는 `/api/health`(`degraded`)로 본다
 
 ## Architecture
 
@@ -43,8 +50,13 @@ python mcp_server.py
 
 ### Model Routing
 
-- 사용자 모델 선택은 없다. 서버가 **같은 Flash 계열을 한 세대씩 내려가며** 시도한다:
-  `gemini-3.7-flash` → `gemini-3.6-flash` → `gemini-3.5-flash` (`src/chat.py`의 `MODEL_CHAIN`)
+- 사용자 모델 선택은 없다. 서버가 **Flash 계열을 한 세대씩 내려가며** 시도한다:
+  `gemini-3.8-flash` → `gemini-3.6-flash` → `gemini-3.5-flash-lite` (`src/chat.py`의 `MODEL_CHAIN`)
+- **버전을 박아도 Google 이 다른 모델로 돌려 답할 수 있다.** 2026-12 에 `gemini-3.7-flash`는
+  3.8-flash 로, `gemini-3.5-flash`는 3.6-flash 로 답하고 있었다(응답의 `model_version`). 예전
+  체인 3.7 → 3.6 → 3.5 는 실제로는 3.8 → 3.6 → 3.6 이라 마지막 단계가 같은 모델을 다시
+  불렀다. 그래서 마지막 단계를 다른 모델(Flash-Lite)로 바꿨다. 요청한 버전과 응답 모델이 다르면
+  관리자 모델 화면에 "(대체됨)"이 붙는다(`_is_rerouted`)
 - **Pro 로 폴백하던 예전 경로가 32% 오류 환불의 원인이었다.** 이 키에서 `gemini-pro-latest`는
   `gemini-3.1-pro`로 해석되고 무료 티어 한도가 **0**이라(`429 RESOURCE_EXHAUSTED, limit: 0`)
   한 번도 성공할 수 없었다. Flash 의 일시적인 분당 한도(`Please retry in 47s`)가 확정 실패로
@@ -58,7 +70,24 @@ python mcp_server.py
 - `PRIMARY_MODEL_KEY`(= `MODEL_CHAIN[0]`), `ROUTING_MODEL_KEYS`, `CHAT_CREDIT_COST`가 라우팅과
   고정 이용권 비용을 정의한다
 - `MODEL_CONFIG` 딕셔너리는 모델 ID, provider, pricing, thinking level 메타데이터를 보관한다
-- provider별 스트리밍 분리: `_stream_gemini()` (동기 이터레이터를 `run_in_executor`로 래핑), `_stream_anthropic()` (네이티브 async)
+- provider별 스트리밍 분리: `_stream_gemini()` (SDK async 클라이언트 `client.aio`), `_stream_anthropic()` (네이티브 async)
+- **답변 기한.** 보이는 글자가 나오기 전까지 `FIRST_TOKEN_TIMEOUT_S`(45초), 그 뒤로는 청크 사이
+  `CHUNK_IDLE_TIMEOUT_S`(60초). 첫 기한을 넘기면 timeout 오류로 끝내고 체인의 다음 모델로 간다.
+  생각(thinking)은 이 시간 안에 일어나고 그동안 청크가 오지 않는다. **체인의 마지막 모델은
+  `LAST_MODEL_FIRST_TOKEN_TIMEOUT_S`(150초)를 쓴다** — 넘길 곳이 없는데 45초에 끊으면 생각이 긴
+  정상 답을 버리고 오류·환불만 남는다. 실패한 스트림은 오류를 내보내기 전에 닫는다
+  예전에는 동기 이터레이터를 스레드에서 돌려 끊을 수가 없었고, 첫 토큰까지 22분 걸린 턴도 있었다.
+  성공한 턴의 첫 토큰은 p50 5.7초, p95 94초였다(2026-09~12). 기한은 `asyncio.wait_for`로
+  건다. httpx 타임아웃은 바이트 사이 간격이라 느리게 흘러나오는 응답을 끊지 못한다
+- **`finish_reason`이 STOP 이 아니면 답 끝에 안내를 붙인다**(MAX_TOKENS 면 "길이 제한에 걸려
+  끊겼습니다"). 보이는 글자 없이 끝나면 오류로 보고 다음 모델로 간다. 답변 상한은
+  `ANSWER_MAX_OUTPUT_TOKENS`(16384) — **생각 토큰도 이 상한에 포함된다**
+- **보조 호출(재작성·재순위)은 `_generate_utility()`** 를 거친다. `UTILITY_MODEL_CHAIN`
+  (3.8-flash → 3.5-flash-lite)을 짧은 기한으로 내려가고, STOP 이 아닌 응답은 버린다.
+  예전 상한(재작성 150, 재순위 700 토큰)은 생각 토큰에 다 먹혀서 **재순위는 80번 중 한 번도
+  성공하지 못했고**(JSON 이 잘려 벡터 순서로 대체), 재작성은 "User: 바하는? (" 같은 조각을
+  검색어로 썼다. 3.8-flash 는 `thinking_level="minimal"`을 400 으로 거절하므로
+  `MODEL_CONFIG`의 `lowest_thinking_level`로 낮춘다
 - **모르는 모델을 primary 로 채우지 않는다.** 예전에는 `resolved_model or PRIMARY_MODEL_KEY`
   라서 오류 턴 전부가 primary 사용 실적으로 집계됐다(오류 21건이 실제로는 Pro 의 429 인데
   flash 로 기록돼 있었다). 답한 모델이 없으면 `messages.model`·`chat_turns.resolved_model`을
@@ -68,6 +97,11 @@ python mcp_server.py
   하나로는 "3.7 이 실패해서 3.6 이 답했다"와 "처음부터 3.6 이었다"를 구분할 수 없다
 - 체인 각 세대의 활성화 여부는 `model_settings` DB 테이블 + `_model_enabled` 인메모리 캐시에
   저장한다. `MODEL_ROUTING_VERSION`을 올리면 다음 기동에서 전 세대를 다시 켜고 마커를 갱신한다
+- **대화 기록에서 실패한 턴은 뺀다**(`get_history_messages`). 오류 턴의 어시스턴트 메시지는
+  "Gemini 서버가 일시적으로 과부하 상태입니다…" 같은 안내라서, 남겨 두면 다음 질문의 재작성과
+  답변에 이전 답변처럼 들어갔다. `partial_error`(답 일부가 나간 턴)는 남기되, 답 끝에 붙은
+  오류·중단 안내(`\n\n---\n*…*`)는 떼고 넣는다(`server._without_status_notices`). turn_id 는
+  있는데 턴 행이 없는 메시지(턴 기록에 실패한 요청)도 뺀다
 - 클라이언트의 `/api/chat` 요청에는 모델 필드가 없고, 모델별 이용권 오버라이드나 표시 순서도 제공하지 않는다
 
 ### Vector Search
@@ -77,6 +111,43 @@ python mcp_server.py
 - payload 스키마는 **`src/payloads.py`에 TypedDict로 선언**돼 있다. 산문 설명이 아니라 그쪽이 계약이다
 - payload 구조로 컬렉션 타입 구분: `source_type == "aark"` → 지식베이스, `title` 있으면 Q&A, `chapter` 있으면 규정집.
   **판정 순서 주의** — 지식베이스 payload도 `chapter`를 갖고 있으므로 `source_type`을 먼저 본다
+- `src/chat.py`는 dense 에 `MatchText` 전문 검색 arm 을 붙여 RRF 로 합친다(`_lexical_match_texts`).
+  `MatchText`는 **모든 단어가 들어 있는 점만** 맞는다. 질문 전체를 넣는 arm 은 짧은 키워드
+  질문(실사용 질문의 7%)에서만 결과가 있고 문장 질문에서는 0건이다. 그래서 부품 번호
+  (UL94, V-0, M8 처럼 영문과 숫자가 섞인 토큰, `_lexical_code_tokens`)만으로 arm 을 하나 더 만든다
+- **부품 번호가 모두 토큰 단위로 들어 있는 문서는 코사인 하한(`min_score` 0.5) 아래여도 후보에
+  남긴다**(`lexical_match`, `_contains_code_token`). 문장 질문의 임베딩은 문장 전체 뜻을 따라가서
+  해당 부품을 다룬 글의 코사인이 0.5 아래로 나오는 일이 많고, 하한이 그 글을 지워 버렸다.
+  부분 문자열로 비교하면 "M8"이 "M80"이나 base64 덩어리에도 걸리므로 토큰 경계를 본다.
+  숫자에 단위가 붙은 토큰(3D, 12V, 600V, 10mm)은 흔해서 예외를 주지 않는다(`_floor_exempt_tokens`).
+  전문 검색 arm 에는 그대로 쓴다. `bench/lexical_arm_bench.py`(부품 번호를 문장으로 묻는 질문
+  80개씩, 재순위 전 후보 풀 기준):
+
+  | 컬렉션 | 후보 풀 recall | hit@7 (코사인 순) | MRR |
+  |---|---|---|---|
+  | Q&A 이전 → 이후 | 0.463 → 0.787 | 0.412 → 0.525 | 0.300 → 0.375 |
+  | AARK 이전 → 이후 | 0.325 → 0.800 | 0.275 → 0.438 | 0.224 → 0.309 |
+
+- 전문 검색이 실패해 dense 로 내려간 결과는 점수가 코사인이므로 하한을 그대로 적용한다
+
+- **긴 Q&A 답변의 뒷조각은 `[답변]` 표시가 없다.** 청커는 글의 첫 조각 머리에만
+  "[질문] … [답변]"을 두고, 긴 답변을 표시 없는 조각으로 이어 자른다. 질문만 있는 글을 거르는
+  필터가 이 조각들도 버리고 있었다(2026-12-11 기준 답변 글 71개의 조각 297개). 청커가 남기는
+  `has_answer`가 있으면 그걸 쓰지만, **운영 컬렉션은 그 필드가 생기기 전에 적재돼 7,296점 모두
+  없다.** 그래서 검색 결과에 뒷조각이 있으면 그 글의 첫 조각을 점 ID(`payloads.point_id`,
+  `uuid5("<글번호>_<조각번호>")`)로 한 번에 조회해 `[답변]`이 있는지 보고, 있으면 뒷조각 앞에
+  "[답변] (앞 조각에서 이어짐)"을 붙여 남긴다(`_answered_qna_posts`)
+- **base64 덩어리 조각은 어떤 컬렉션에서도 결과로 내지 않는다**(`_looks_encoded`). 7211번 글은
+  본문 이미지가 base64 텍스트로 수집돼 조각 194개가 전부 그렇다. 8자 이상이면서 대·소문자·숫자가
+  섞인 토큰이 글자의 30% 이상이면 거른다. 2026-12-11 기준 이 글 말고는 모든 컬렉션의 모든 조각이
+  10% 미만이었다
+- Q&A 검색 결과에는 작성일(`date`)이 실리고 프롬프트 문서 머리에 `(작성일 …)`으로 들어간다.
+  게시판은 2025-02-23 이후 글이 없어서, 날짜 없이는 지난 규정의 해석을 현재 규정처럼 인용한다.
+  시스템 프롬프트가 2026 규정과 다르면 규정을 따르고 차이를 짚으라고 지시한다
+- 재순위는 후보 전체를 0–10 점으로 매기고 `RERANK_MIN_SCORE`(3) 미만을 버린다. 남는 게
+  `RERANK_MIN_KEEP`(3)보다 적으면 상위 3개를 남긴다 — Flash-Lite 는 관련 문서까지 전부 0 점을
+  주기도 했다. 재순위가 실패하면 벡터 순서를 쓰고, `retrieval` 이벤트의 `reranked`가 false 다.
+  후보가 0~1개라 재순위를 부르지 않았으면 null 이다
 
 ### 소스 레지스트리
 
@@ -89,6 +160,12 @@ python mcp_server.py
 | `rules` | `ksae-formula-rules` | 규정 | 공식 | — |
 | `qna` | `ksae-qna` | Q&A | 공식 해석 | `category` |
 | `kb` | `ksae-aark-kb` | AARK | 경험담 | — |
+
+`rules`(`ksae-formula-rules`)는 연도 없는 예전 Formula 차량기술규정이다.
+`ksae-rules-formula-vehicle-technical-2026-v2`가 있으면 **검색에서 뺀다**
+(`_legacy_rules_superseded`) — 같이 찾으면 옛 조항과 2026 조항이 한 답에 섞였다(실사용 80턴 중
+20턴). `bench/legacy_rules_coverage.py`로 확인한 결과 예전 청크 161개 중 98.8%가 2026 컬렉션에
+코사인 0.8 이상인 짝이 있고 100%가 0.7 이상이다. 가장 약한 짝도 같은 조항을 다르게 자른 것이었다.
 
 지식베이스는 `url`이 없다(익명 채팅이라 링크할 원문이 없음). 대신 `dates`·`confidence`를
 검색 결과에 실어 보내 UI가 발언일과 신뢰도 배지로 표시한다.
@@ -115,8 +192,7 @@ v1은 「전선 표기 요구 범위」를, sparse-only는 「3D프린터 난연
 RRF 융합은 v1과 품질이 사실상 같다. 지연은 공개 HTTPS 경유라 실행마다 편차가 커서
 유의미한 차이를 말할 수 없었다.
 
-부품번호 검색을 정말 개선하려면 전면 전환이 아니라 **질의 유형 라우팅**
-(코드 토큰 단독 질의일 때만 어휘 arm 가중)이 맞는 방향이다.
+부품번호 검색은 전면 전환 대신 부품 번호만으로 만든 `MatchText` arm 으로 개선했다(위 Vector Search 절).
 
 **AARK 신뢰도** — 검색 단계에서는 신뢰도로 거르지 않고 모든 청크를 대상으로 한다.
 `confidence`는 검색 결과의 합의 수준 배지와 답변 표현을 위한 메타데이터로만 사용한다.

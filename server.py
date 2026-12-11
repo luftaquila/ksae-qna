@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import secrets
 import time
 import uuid
@@ -51,7 +52,7 @@ from src.auth import (
     get_current_user,
     get_messages,
     get_monthly_refill_credits,
-    get_recent_messages,
+    get_history_messages,
     get_site_setting,
     live_credit_lots,
     get_admin_overview_stats,
@@ -733,14 +734,27 @@ async def collections_list():
     return {"collections": get_public_collections()}
 
 
+# 답변 끝의 "\n\n---\n*…*" 는 오류·중단 안내다(아래 consume_llm 과 chat._FINISH_NOTICE).
+# 대화 기록에 남기면 다음 질문에서 모델이 그 안내를 자기 답의 일부로 읽는다.
+_STATUS_NOTICE_TAIL = re.compile(r"\n+---\n\*[^*\n]+\*\s*$")
+
+
+def _without_status_notices(text: str) -> str:
+    while True:
+        stripped = _STATUS_NOTICE_TAIL.sub("", text)
+        if stripped == text:
+            return text.rstrip()
+        text = stripped
+
+
 @app.post("/api/chat")
 async def chat(request: Request, req: ChatRequest):
     user = get_current_user(request)
     if not user:
         return JSONResponse({"error": "로그인이 필요합니다"}, status_code=401)
 
-    # Model routing is server-owned: Flash is always attempted first and Pro
-    # is the only fallback. Client payloads cannot select or price a model.
+    # Model routing is server-owned: MODEL_CHAIN is tried in order (Flash, the
+    # previous Flash, Flash-Lite). Client payloads cannot select or price a model.
     if not any(is_model_available(key) for key in ROUTING_MODEL_KEYS):
         return JSONResponse({"error": "답변 모델을 현재 사용할 수 없습니다."}, status_code=503)
 
@@ -770,8 +784,11 @@ async def chat(request: Request, req: ChatRequest):
 
         history = []
         if req.session_id:
-            for msg in get_recent_messages(session_id)[-10:]:
-                history.append({"role": msg["role"], "content": msg["content"]})
+            for msg in get_history_messages(session_id):
+                content = msg["content"]
+                if msg["role"] == "assistant":
+                    content = _without_status_notices(content)
+                history.append({"role": msg["role"], "content": content})
 
         turn_id = uuid.uuid4().hex
         user_message = add_message(session_id, "user", req.query, turn_id=turn_id)
@@ -1023,10 +1040,19 @@ async def live():
 
 @app.get("/ready")
 async def ready():
-    health = await asyncio.to_thread(get_health_status)
-    health["database"] = await asyncio.to_thread(check_db_health)
-    ready_status = health["database"] and health["qdrant"] and health["any_model_available"]
-    return JSONResponse({"status": "ready" if ready_status else "not_ready", **health}, status_code=200 if ready_status else 503)
+    """Readiness gates only on what every route needs: the database.
+
+    It used to require Qdrant and a model too, so a Qdrant restart took the
+    whole site out of the Service — login and the payment return and webhook
+    included — and a slow Qdrant made the probe itself time out.  Qdrant and
+    model state are reported by /api/health instead; the chat route answers
+    their failures on its own.
+    """
+    database = await asyncio.to_thread(check_db_health)
+    return JSONResponse(
+        {"status": "ready" if database else "not_ready", "database": database},
+        status_code=200 if database else 503,
+    )
 
 
 @app.get("/api/health")

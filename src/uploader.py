@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import logging
-import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -21,6 +20,8 @@ from qdrant_client.models import (
     PointStruct,
     VectorParams,
 )
+
+from src.payloads import point_id
 
 logger = logging.getLogger(__name__)
 
@@ -147,7 +148,7 @@ def upload_to_qdrant(
 
         points = [
             PointStruct(
-                id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"{chunk['post_id']}_{chunk['chunk_index']}")),
+                id=point_id(chunk["post_id"], chunk["chunk_index"]),
                 vector=embedding.tolist(),
                 payload={
                     "id": chunk["post_id"],
