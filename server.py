@@ -20,6 +20,7 @@ from fastapi.responses import (
     JSONResponse,
     PlainTextResponse,
     RedirectResponse,
+    Response,
     StreamingResponse,
 )
 from fastapi.staticfiles import StaticFiles
@@ -340,6 +341,45 @@ async def payment_result_page():
 @app.get("/policy")
 async def policy_page():
     return FileResponse("static/policy.html")
+
+
+# ---------------------------------------------------------------------------
+# 검색엔진용 파일.  주소는 SITE_URL 과 같은 정식 주소로 적는다.
+# ---------------------------------------------------------------------------
+_CANONICAL_BASE = "https://ksae-qna.luftaquila.io"
+
+_ROBOTS_TXT = f"""User-agent: *
+Disallow: /api/
+Disallow: /account
+Disallow: /admin
+Disallow: /signup/
+Disallow: /payments/
+Disallow: /review-login
+
+Sitemap: {_CANONICAL_BASE}/sitemap.xml
+"""
+
+_SITEMAP_XML = f"""<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>{_CANONICAL_BASE}/</loc></url>
+  <url><loc>{_CANONICAL_BASE}/policy</loc></url>
+</urlset>
+"""
+
+
+@app.get("/robots.txt")
+async def robots_txt():
+    return PlainTextResponse(_ROBOTS_TXT)
+
+
+@app.get("/sitemap.xml")
+async def sitemap_xml():
+    return Response(_SITEMAP_XML, media_type="application/xml")
+
+
+@app.get("/favicon.ico")
+async def favicon():
+    return FileResponse("static/favicon.ico", media_type="image/x-icon")
 
 
 # ---------------------------------------------------------------------------
