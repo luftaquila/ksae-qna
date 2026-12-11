@@ -149,6 +149,9 @@ section 상한이 따로 있는 이유는 지식베이스에서 항목 하나가
   녹아 없어지지 않는다. 환불(`refund_credit`)은 무료분으로 들어간다 — 어느 쪽에서 나갔는지
   거래별로 추적하지 않고, 우리 잘못에 대한 보상은 구매분으로 세지 않는 편이 맞다
 - 월 자동 충전은 `monthly_credit_refills`의 월별 PK로 중복 실행을 막고, 관리자는 같은 floor 충전을 즉시 실행 가능
+- **관리자는 잔액을 덮어쓰지 못한다.** 관리자 경로에서 `paid_credits`와 `credit_lots`를 바꾸는 것은
+  결제 취소 회수뿐이다. 그 밖의 지급은 `src/admin.py`의 무료분 지급(`credit_grants`, 사유 필수)이고,
+  회수는 지급 건마다 한 번, 그 시점 무료 잔액까지만 뺀다
 - 세션 삭제는 soft delete (`deleted_at` 컬럼) — 사용자에게는 숨기고 관리자는 열람 가능
 - **회원 탈퇴도 soft delete다.** `users.deleted_at`을 찍고 이용권을 0으로 내리며, 대화·메시지·
   chat_turns·이용 내역은 실제로 삭제한다. 행을 남기는 이유는 같은 구글 계정으로 다시 들어올 때
@@ -160,7 +163,7 @@ section 상한이 따로 있는 이유는 지식베이스에서 항목 하나가
   `pending_signup`으로 보내고, `get_or_create_user()`는 그런 행을 `privacy_consent_version`
   없이는 되살리지 않는다(`ValueError`). 되살릴 때 동의 시각·버전을 지금 값으로 다시 적는다.
   예전에는 콜백이 바로 되살려서 탈퇴 후 재로그인하면 동의 없이 곧바로 채팅으로 들어갔다
-- 탈퇴 계정은 월 충전(`_refill_users_to_floor`)과 일괄 조정(`admin_bulk_set_credits`)에서도
+- 탈퇴 계정은 월 충전(`_refill_users_to_floor`)과 전체 지급(`admin.grant_free_credits_to_all`)에서도
   빠진다. 채워두면 되살아나는 순간 그 이용권을 그대로 받게 되고, 월 충전은 매달 저절로 돌기
   때문에 이걸 놓치면 구멍이 자동으로 다시 열린다
 
@@ -208,7 +211,8 @@ section 상한이 따로 있는 이유는 지식베이스에서 항목 하나가
 
 SQLite (`data/users.db`), WAL 모드. 테이블:
 - `users`(`credits` 총 잔액 + `paid_credits` 구매분), `sessions`, `messages`, `token_transactions`,
-  `model_settings`, `site_settings`, `monthly_credit_refills`, `payments`
+  `model_settings`, `site_settings`, `monthly_credit_refills`, `payments`, `credit_lots`,
+  `credit_grants`, `chat_turns`(`credit_refunded`: 오류 환불 여부)
 - 스키마 마이그레이션은 `init_db()`에서 `ALTER TABLE ... ADD COLUMN`을 try/except로 처리
 
 ### Initialization
@@ -234,7 +238,9 @@ Incremental 모드는 기존 posts.json과 비교하여 신규만 처리.
 ### Frontend
 
 바닐라 JS (`static/`). SSE via `fetch` + `ReadableStream`. marked.js로 마크다운 렌더링. CSS 변수 기반 라이트/다크 테마.
-관리자 페이지 (`/admin`): 사용자 이용권 관리, 대화 기록 열람, 모델별 API 토큰 사용량/비용 추산.
+관리자 페이지 (`/admin`): 운영 현황(확인할 것, 매출과 LLM 비용, 검색 데이터 최신성), 사용자별
+잔액·지급·회수, 대화 기록, 오류·폴백 기록, 결제 검색·취소, 모델, 설정. 집계는 `src/admin.py`에 있다.
+비용은 설정의 원/달러 환율이 있으면 원, 없으면 달러로 표시한다.
 
 컨트롤 바에는 검색 소스만 표시한다. 소스 칩과 필터는 `/api/collections` 응답으로
 렌더되므로 소스를 추가해도 프론트엔드를 고칠 필요가 없다.
@@ -267,5 +273,5 @@ Incremental 모드는 기존 posts.json과 비교하여 신규만 처리.
 - `NICEPAY_SECRET_KEY`는 서버 전용이다. 이 저장소는 public이므로 절대 커밋하지 말 것
 - `python-multipart`는 결제 returnUrl 때문에 필요하다. starlette의 `Request.form()`이
   content-type 분기보다 먼저 `parse_options_header`를 assert 해서, urlencoded 본문에도 요구한다
-- 무료 충전 라우트 `POST /api/credits/topup`은 유료화하면서 제거했다. 관리자 조정은
-  `/api/admin/users/{id}/credits`와 `/api/admin/credits/bulk`가 담당한다
+- 무료 충전 라우트 `POST /api/credits/topup`은 유료화하면서 제거했다. 관리자 지급은
+  `/api/admin/users/{id}/grants`와 `/api/admin/credits/grant-all`, 회수는 `/api/admin/grants/{id}/revoke`다
