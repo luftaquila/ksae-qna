@@ -1093,3 +1093,106 @@ def test_part_number_matches_survive_the_cosine_floor(monkeypatch):
     assert chat._search_collection(
         [0.0, 1.0], chat.COLLECTIONS["qna"], 5, 0.5, None, query_text="전선 굵기 규정"
     ) == []
+
+
+# 긴 답변은 여러 조각으로 나뉘고, 두 번째 조각부터는 [답변] 표시가 없다. 예전 필터는
+# 이를 질문만 있는 글로 보고 버렸다(2026-12-11 기준 답변 글 71개의 조각 297개).
+def _qna_point(post_id, chunk_index, content, **extra):
+    return SimpleNamespace(
+        id=chat.point_id(post_id, chunk_index),
+        vector=None,
+        score=0.9,
+        payload={"id": post_id, "title": f"글 {post_id}", "chunk_index": chunk_index, "content": content, **extra},
+    )
+
+
+class _QnaQdrant:
+    def __init__(self, hits, stored, fail_retrieve=False):
+        self.hits = hits
+        self.stored = {point.id: point for point in stored}
+        self.fail_retrieve = fail_retrieve
+        self.retrieved = []
+
+    def query_points(self, **_kwargs):
+        return SimpleNamespace(points=self.hits)
+
+    def retrieve(self, collection_name, ids, with_payload=True, with_vectors=False):
+        self.retrieved.append(list(ids))
+        if self.fail_retrieve:
+            raise RuntimeError("qdrant down")
+        return [self.stored[i] for i in ids if i in self.stored]
+
+
+def _qna_search(monkeypatch, qdrant):
+    monkeypatch.setattr(chat, "_qdrant", qdrant)
+    return chat._search_collection([1.0], chat.COLLECTIONS["qna"], 10, 0.0, None)
+
+
+def test_answer_continuation_chunks_are_kept_with_a_marker(monkeypatch):
+    answered_first = _qna_point(1, 0, "[질문] 축전지 박스\n해석 방법?\n\n[답변]\n두 가지가 있습니다.")
+    unanswered_first = _qna_point(2, 0, "[질문] 긴 질문\n내용")
+    hits = [
+        _qna_point(1, 1, "내벽과 외벽의 강성으로 입증합니다."),
+        _qna_point(2, 1, "질문이 이어집니다."),
+    ]
+    qdrant = _QnaQdrant(hits, [answered_first, unanswered_first])
+
+    found = _qna_search(monkeypatch, qdrant)
+
+    assert [hit["post_id"] for hit in found] == [1]
+    assert found[0]["content"] == chat.QNA_CONTINUATION_PREFIX + "내벽과 외벽의 강성으로 입증합니다."
+    assert "[답변]" in chat._rerank_excerpt(found[0])
+    # 두 글의 첫 조각을 한 번에 조회한다.
+    assert sorted(qdrant.retrieved[0]) == sorted([answered_first.id, unanswered_first.id])
+
+
+def test_has_answer_payload_skips_the_lookup(monkeypatch):
+    hits = [
+        _qna_point(3, 2, "답변 이어짐", has_answer=True),
+        _qna_point(4, 1, "질문 이어짐", has_answer=False),
+        _qna_point(5, 0, "[질문] 답 없는 글"),
+    ]
+    qdrant = _QnaQdrant(hits, [])
+
+    found = _qna_search(monkeypatch, qdrant)
+
+    assert [hit["post_id"] for hit in found] == [3]
+    assert qdrant.retrieved == []
+
+
+def test_continuation_lookup_failure_falls_back_to_dropping(monkeypatch):
+    hits = [
+        _qna_point(1, 1, "이어지는 답변"),
+        _qna_point(6, 0, "[질문] 질문\n[답변]\n답"),
+    ]
+    found = _qna_search(monkeypatch, _QnaQdrant(hits, [], fail_retrieve=True))
+
+    assert [hit["post_id"] for hit in found] == [6]
+
+
+def test_point_id_matches_the_uploader_scheme():
+    import uuid
+
+    assert chat.point_id(11344, 1) == str(uuid.uuid5(uuid.NAMESPACE_URL, "11344_1"))
+
+
+# 7211번 글은 본문에 붙은 이미지가 base64 텍스트로 수집돼 조각 194개가 전부 이렇다.
+def test_base64_chunks_are_never_sources(monkeypatch):
+    blob = " ".join(["QIFAgUCBx6JAAI7", "HIlcIHCgQKBAoEC", "gQgCO0gUCBQIFA", "Cp9riPZtQKRaxOf1"] * 20)
+    hits = [
+        _qna_point(7211, 0, "[질문] SIM 관련 규정\n그림\n\n[답변]\n" + blob),
+        _qna_point(7, 0, "[질문] KLS7275H 베어링 QS165 사용\n[답변]\nUL94 V-0 등급이면 됩니다."),
+    ]
+
+    found = _qna_search(monkeypatch, _QnaQdrant(hits, []))
+
+    assert [hit["post_id"] for hit in found] == [7]
+    assert chat._looks_encoded(blob) is True
+    assert chat._looks_encoded("Main Hoop 와 Front Hoop 은 Steel 4130 튜브로 제작") is False
+
+
+def test_part_number_match_is_whole_token():
+    assert chat._contains_code_token("M8 볼트를 쓰세요", "M8")
+    assert chat._contains_code_token("규격(m8)", "M8")
+    assert not chat._contains_code_token("M80 볼트", "M8")
+    assert not chat._contains_code_token("gQgCO0M8xYz", "M8")

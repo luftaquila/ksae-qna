@@ -25,6 +25,7 @@ from google.genai import types
 from qdrant_client import QdrantClient, models
 from sentence_transformers import SentenceTransformer
 
+from src.payloads import point_id
 from src.auth import (
     get_model_settings_map,
     get_site_setting,
@@ -773,6 +774,84 @@ def _lexical_match_texts(query_text: str | None) -> list[str]:
     return texts
 
 
+def _contains_code_token(content: str, token: str) -> bool:
+    """Whole-token match, so "M8" does not match "M80" or a run of base64."""
+    return re.search(
+        rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])", content, re.IGNORECASE
+    ) is not None
+
+
+_ENCODED_TOKEN_RE = re.compile(r"[A-Za-z0-9+/=]{8,}")
+
+
+def _looks_encoded(content: str) -> bool:
+    """True for chunks that are mostly base64, e.g. an image pasted into a post.
+
+    Base64 tokens mix upper case, lower case and digits; part numbers
+    (KLS7275H, QS165) and English words do not.  On 2026-12-11 the only Q&A
+    chunks above 30% were the 194 chunks of post 7211 (an inline image), and
+    every other chunk in every collection was below 10%.
+    """
+    tokens = content.split()
+    total = sum(len(token) for token in tokens)
+    if not total:
+        return False
+    encoded = sum(
+        len(token)
+        for token in tokens
+        if _ENCODED_TOKEN_RE.fullmatch(token)
+        and re.search(r"[a-z]", token)
+        and re.search(r"[A-Z]", token)
+        and re.search(r"\d", token)
+    )
+    return encoded / total >= 0.3
+
+
+QNA_CONTINUATION_PREFIX = "[답변] (앞 조각에서 이어짐)\n"
+
+
+def _answered_qna_posts(col_name: str, points: list) -> set:
+    """Posts whose later chunks in ``points`` are answer text.
+
+    The chunker puts "[질문] … [답변]" at the head of a post's first chunk and
+    splits a long answer into further chunks that carry no marker.  Without
+    the marker those chunks look like an unanswered question and were dropped:
+    297 chunks of 71 answered posts on 2026-12-11.  ``has_answer`` says it
+    directly, but the live collection predates that field, so the first chunk
+    of each such post is fetched by its point id and checked for the marker.
+    """
+    answered: set = set()
+    unknown: set = set()
+    for point in points:
+        payload = point.payload or {}
+        post_id = payload.get("id")
+        if post_id is None or not payload.get("chunk_index"):
+            continue
+        if "[답변]" in (payload.get("content") or ""):
+            continue
+        if payload.get("has_answer") is True:
+            answered.add(post_id)
+        elif "has_answer" not in payload:
+            unknown.add(post_id)
+    if not unknown:
+        return answered
+    try:
+        firsts = _qdrant.retrieve(
+            collection_name=col_name,
+            ids=[point_id(post_id, 0) for post_id in sorted(unknown, key=str)],
+            with_payload=["id", "content"],
+            with_vectors=False,
+        )
+    except Exception as exc:
+        logger.warning("Q&A first-chunk lookup failed for '%s': %s", col_name, exc)
+        return answered
+    for first in firsts:
+        payload = first.payload or {}
+        if "[답변]" in (payload.get("content") or ""):
+            answered.add(payload.get("id"))
+    return answered
+
+
 def _search_collection(
     vector: list[float],
     col_name: str,
@@ -862,7 +941,9 @@ def _search_collection(
     # 질문에 든 부품 번호가 모두 들어 있는 문서는 코사인이 낮아도 남긴다.  문장 질문은
     # 임베딩이 문장 전체의 뜻을 따라가서 "UL94 V-0 써도 되나요?" 와 UL94 를 다룬 글의
     # 코사인이 0.5 아래로 나오는 일이 많다.  재순위 모델이 후보 전체를 다시 본다.
-    code_tokens = [token.lower() for token in _lexical_code_tokens(query_text)] if query_text else []
+    code_tokens = _lexical_code_tokens(query_text) if query_text else []
+    is_qna = col_name == COLLECTIONS.get("qna")
+    answered_posts = _answered_qna_posts(col_name, results.points) if is_qna else set()
 
     hits = []
     for hit in results.points:
@@ -878,8 +959,11 @@ def _search_collection(
 
         payload = hit.payload or {}
         content = payload.get("content", "") or payload.get("chunk_text", "")
-        content_lower = content.lower()
-        lexical_match = bool(code_tokens) and all(token in content_lower for token in code_tokens)
+        if _looks_encoded(content):
+            continue
+        lexical_match = bool(code_tokens) and all(
+            _contains_code_token(content, token) for token in code_tokens
+        )
 
         # Skip min_score for raw RRF scores (different scale); apply for cosine/dense scores
         if is_hybrid and not use_cosine:
@@ -889,9 +973,13 @@ def _search_collection(
 
         # A sizeable part of the archived Q&A collection contains only the
         # user's question.  Treating that text as an answer was a recurring
-        # source of confident hallucinations.
-        if col_name == COLLECTIONS.get("qna") and "[답변]" not in content:
-            continue
+        # source of confident hallucinations.  A later chunk of an answered
+        # post is answer text without the marker; it gets one so the prompt
+        # rule "use only what follows [답변]" covers it.
+        if is_qna and "[답변]" not in content:
+            if not payload.get("chunk_index") or payload.get("id") not in answered_posts:
+                continue
+            content = QNA_CONTINUATION_PREFIX + content
 
         if payload.get("source_type") == "aark":
             # Anonymous community knowledge base: no URL, confidence-graded.

@@ -11,9 +11,19 @@ the ``title`` / ``chapter`` duck-typing used for the older two sources.
 
 from __future__ import annotations
 
+import uuid
 from typing import Literal, NotRequired, TypedDict
 
 Confidence = Literal["합의됨", "다수의견", "단일제보", "미해결"]
+
+
+def point_id(source_id: str | int, chunk_index: int) -> str:
+    """Qdrant point id of one chunk, as ``src/uploader.py`` writes it.
+
+    Retrieval uses it to fetch a sibling chunk directly, e.g. the first chunk
+    of a Q&A post to learn whether the post has an answer.
+    """
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"{source_id}_{chunk_index}"))
 
 
 class BasePayload(TypedDict):
@@ -32,7 +42,9 @@ class QnaPayload(BasePayload):
     author: str
     date: str
     url: str
-    has_answer: bool
+    # Added to the chunker on 2026-08-10.  The live collection was uploaded
+    # before that and has no point with this field (checked 2026-12-11).
+    has_answer: NotRequired[bool]
 
 
 class RulesPayload(BasePayload):

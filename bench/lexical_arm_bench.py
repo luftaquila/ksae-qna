@@ -6,11 +6,15 @@ matches nothing, so the lexical arm never fires for the part numbers that need
 it most.  This bench asks part-number questions as sentences and compares
 three variants of ``search_with_metadata``:
 
-  dense   no full-text arm
-  whole   full-text arm with the whole query (the behaviour before 2026-12)
-  codes   whole-query arm plus an arm with the part-number tokens only
+  dense        no full-text arm
+  whole        full-text arm with the whole query (the behaviour before 2026-12)
+  codes_floor  whole-query arm plus an arm with the part-number tokens only
+  codes        as codes_floor, and hits containing every part number are kept
+               below the cosine floor (the behaviour from 2026-12)
 
-Gold: a candidate is relevant when its content contains the token.  Metrics
+Gold: a candidate is relevant when its content contains the token as a whole
+token.  Tokens are sampled from readable chunks only: base64 runs pasted into
+a post look like part numbers but are filtered out of search.  Metrics
 are recall in the candidate pool handed to the reranker, hit@7 in cosine
 order (what is used when the reranker fails), and MRR over the pool.
 
@@ -67,6 +71,8 @@ def scroll_contents(client: QdrantClient, collection: str) -> list[str]:
 def sample_tokens(contents: list[str], n: int, rng: random.Random, max_df: int) -> list[str]:
     df: Counter[str] = Counter()
     for content in contents:
+        if chat._looks_encoded(content):
+            continue  # base64 runs look like part numbers but are never sources
         for token in set(ORIGINAL_CODE_TOKENS(content)):
             if len(token) >= 3:
                 df[token] += 1
@@ -76,14 +82,17 @@ def sample_tokens(contents: list[str], n: int, rng: random.Random, max_df: int) 
 
 
 def run_variant(name: str, queries: list[tuple[str, str]], collection_key: str, min_score: float) -> dict:
-    # (full-text arms, part-number tokens).  Without tokens nothing is exempt
-    # from the cosine floor, which is how search behaved before 2026-12.
+    # (full-text arms, part-number tokens, floor exemption check).  Without
+    # tokens nothing is exempt from the cosine floor, which is how search
+    # behaved before 2026-12.
+    never = lambda _content, _token: False  # noqa: E731
     variants = {
-        "dense": (lambda _query: [], lambda _query: []),
-        "whole": (lambda query: [query] if query else [], lambda _query: []),
-        "codes": (ORIGINAL_MATCH_TEXTS, ORIGINAL_CODE_TOKENS),
+        "dense": (lambda _query: [], lambda _query: [], never),
+        "whole": (lambda query: [query] if query else [], lambda _query: [], never),
+        "codes_floor": (ORIGINAL_MATCH_TEXTS, ORIGINAL_CODE_TOKENS, never),
+        "codes": (ORIGINAL_MATCH_TEXTS, ORIGINAL_CODE_TOKENS, ORIGINAL_CONTAINS),
     }
-    chat._lexical_match_texts, chat._lexical_code_tokens = variants[name]
+    chat._lexical_match_texts, chat._lexical_code_tokens, chat._contains_code_token = variants[name]
     chat._search_cache.clear()
     in_pool = hit7 = 0
     rr: list[float] = []
@@ -92,9 +101,12 @@ def run_variant(name: str, queries: list[tuple[str, str]], collection_key: str, 
         started = time.monotonic()
         hits, _meta = chat.search_with_metadata(query, 7, min_score, [collection_key])
         elapsed.append(time.monotonic() - started)
-        needle = token.lower()
         rank = next(
-            (i + 1 for i, hit in enumerate(hits) if needle in (hit.get("content") or "").lower()),
+            (
+                i + 1
+                for i, hit in enumerate(hits)
+                if ORIGINAL_CONTAINS(hit.get("content") or "", token)
+            ),
             None,
         )
         if rank:
@@ -118,6 +130,7 @@ def run_variant(name: str, queries: list[tuple[str, str]], collection_key: str, 
 
 ORIGINAL_MATCH_TEXTS = chat._lexical_match_texts
 ORIGINAL_CODE_TOKENS = chat._lexical_code_tokens
+ORIGINAL_CONTAINS = chat._contains_code_token
 
 
 class _MemoEncoder:
@@ -158,12 +171,13 @@ def main() -> None:
         tokens = sample_tokens(contents, args.per_collection, rng, args.max_df)
         queries = [(TEMPLATES[i % len(TEMPLATES)].format(t=token), token) for i, token in enumerate(tokens)]
         print(f"{key}: {len(contents)} points, {len(queries)} part-number queries", flush=True)
-        for variant in ("dense", "whole", "codes"):
+        for variant in ("dense", "whole", "codes_floor", "codes"):
             result = run_variant(variant, queries, key, args.min_score)
             results.append(result)
             print(json.dumps(result, ensure_ascii=False), flush=True)
     chat._lexical_match_texts = ORIGINAL_MATCH_TEXTS
     chat._lexical_code_tokens = ORIGINAL_CODE_TOKENS
+    chat._contains_code_token = ORIGINAL_CONTAINS
 
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
