@@ -5,12 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <title>PitBot · KSAE Q&A</title>
+  <meta name="description" content="자작자동차 규정 및 Q&amp;A 챗봇">
   <link rel="canonical" href="https://ksae-qna.luftaquila.io/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="PitBot">
   <meta property="og:locale" content="ko_KR">
   <meta property="og:url" content="https://ksae-qna.luftaquila.io/">
   <meta property="og:title" content="PitBot · KSAE Q&A">
+  <meta property="og:description" content="자작자동차 규정 및 Q&amp;A 챗봇">
   <script type="application/ld+json">{"@context":"https://schema.org","@type":"WebSite","name":"PitBot","url":"https://ksae-qna.luftaquila.io/"}</script>
   <script src="/static/bypass.js"></script>
   <link rel="icon" href="/favicon.ico" sizes="48x48">
@@ -66,7 +68,18 @@
 
       <div class="main">
         <div class="chat-wrapper">
-          <div id="chat" class="chat"></div>
+          <!-- script.js 의 showWelcome() 이 그리는 첫 화면과 같다. JS 를 돌리지 않는 크롤러도 읽게 미리 둔다. -->
+          <div id="chat" class="chat welcome-mode">
+            <div class="welcome">
+              <div class="welcome-heading">
+                <img class="welcome-logo" src="/static/logo.svg" alt="">
+                <div class="welcome-heading-copy">
+                  <h2 class="welcome-title">PitBot</h2>
+                  <p class="welcome-subtitle">자작자동차 규정 및 Q&amp;A 챗봇</p>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
 
         <form id="form" class="input-area">

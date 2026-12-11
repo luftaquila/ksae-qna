@@ -383,6 +383,15 @@ async def favicon():
     return FileResponse("static/favicon.ico", media_type="image/x-icon")
 
 
+# 네이버 IndexNow 의 key 파일.  사이트 루트의 <key>.txt 가 key 를 그대로 돌려주면 소유자로 본다.
+_INDEXNOW_KEY = "a36cb18861a8af315c60d34412c80571"
+
+
+@app.get(f"/{_INDEXNOW_KEY}.txt")
+async def indexnow_key():
+    return PlainTextResponse(_INDEXNOW_KEY)
+
+
 # ---------------------------------------------------------------------------
 # Auth routes
 # ---------------------------------------------------------------------------
