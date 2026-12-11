@@ -14,7 +14,7 @@ from datetime import datetime
 import httpx
 import pytest
 
-from src import auth, payments
+from src import admin, auth, payments
 
 
 def _init(tmp_path, monkeypatch) -> None:
@@ -565,6 +565,8 @@ _chat_stub.MODEL_CONFIG = {}
 _chat_stub.PRIMARY_MODEL_KEY = "primary"
 _chat_stub.PROMPT_VERSION = "test"
 for _name in (
+    "check_qdrant_health",
+    "get_collection_freshness",
     "get_public_collections",
     "get_all_models_admin",
     "get_health_status",
@@ -937,19 +939,21 @@ def test_cancel_leaves_free_credits_granted_after_the_purchase(tmp_path, monkeyp
     assert _balance(user_id) == (20, 0)
 
 
-def test_an_admin_absolute_adjustment_keeps_the_invariant(tmp_path, monkeypatch):
+def test_an_admin_grant_never_touches_purchased_credits(tmp_path, monkeypatch):
     _init(tmp_path, monkeypatch)
     user_id = _add_user()
     _settle(monkeypatch, user_id, 10)
     assert _balance(user_id) == (10, 10)
 
-    # 총 잔액을 구매분보다 낮게 내리면 구매분도 함께 내려가야 한다.
-    auth.admin_set_credits(user_id, 4)
-    assert _balance(user_id) == (4, 4)
+    # 지급은 무료분만 늘린다.
+    grant = admin.grant_free_credits(user_id, 5, "장애 보상")
+    assert _balance(user_id) == (15, 10)
 
-    # 올릴 때는 무료분만 늘어난다.
-    auth.admin_set_credits(user_id, 9)
-    assert _balance(user_id) == (9, 4)
+    # 회수는 남은 무료분 안에서만 한다. 구매분은 그대로다.
+    assert auth.deduct_credit(user_id, 3)
+    result = admin.revoke_credit_grant(grant["grant_id"])
+    assert result["revoked"] == 2
+    assert _balance(user_id) == (10, 10)
 
 
 # ---------------------------------------------------------------------------

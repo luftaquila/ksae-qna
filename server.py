@@ -29,14 +29,12 @@ from starlette.middleware.sessions import SessionMiddleware
 from src.auth import (
     PRIVACY_CONSENT_VERSION,
     add_message,
-    admin_bulk_set_credits,
     admin_refill_credits_to_floor,
     apply_monthly_credit_refill,
     get_user_by_id,
     refund_credit,
     review_login_enabled,
     admin_get_messages,
-    admin_set_credits,
     check_db_health,
     clear_auth_cookie,
     complete_chat_turn,
@@ -95,6 +93,7 @@ from src.chat import (
     search_and_stream,
     set_model_admin_settings,
 )
+from src import admin as admin_ops
 from src import payments
 
 load_dotenv()
@@ -228,11 +227,6 @@ class PaymentCancelRequest(BaseModel):
     reason: str = Field(default="관리자 취소", min_length=1, max_length=100)
 
 
-class AdminCreditRequest(BaseModel):
-    credits: int = Field(..., ge=0)
-    memo: str = Field(default="관리자 조정", max_length=200)
-
-
 class ModelToggleRequest(BaseModel):
     enabled: bool
 
@@ -259,9 +253,9 @@ class SiteSettingsRequest(BaseModel):
     business: dict[str, str] | None = None
 
 
-class BulkCreditRequest(BaseModel):
-    credits: int = Field(..., ge=0)
-    memo: str = Field(default="관리자 일괄 조정", max_length=200)
+class CreditGrantRequest(BaseModel):
+    amount: int = Field(..., ge=1, le=admin_ops.GRANT_MAX_AMOUNT)
+    reason: str = Field(..., min_length=1, max_length=admin_ops.GRANT_REASON_MAX)
 
 
 class PrivacyConsentRequest(BaseModel):
@@ -1065,22 +1059,46 @@ async def admin_overview(request: Request):
     return {"overview": overview}
 
 
-@app.patch("/api/admin/users/{user_id}/credits")
-async def admin_update_credits(user_id: int, body: AdminCreditRequest, request: Request):
+@app.post("/api/admin/users/{user_id}/grants")
+async def admin_grant_credits(user_id: int, body: CreditGrantRequest, request: Request):
     if not is_admin(request):
         return JSONResponse({"error": "관리자 권한이 필요합니다"}, status_code=403)
-    result = admin_set_credits(user_id, body.credits, body.memo)
+    try:
+        result = admin_ops.grant_free_credits(user_id, body.amount, body.reason)
+    except ValueError:
+        return JSONResponse({"error": "지급 수량과 사유를 확인해주세요"}, status_code=400)
     if result is None:
         return JSONResponse({"error": "사용자를 찾을 수 없습니다"}, status_code=404)
-    return {"credits": result}
+    return {"ok": True, **result}
 
 
-@app.post("/api/admin/credits/bulk")
-async def admin_bulk_credits(body: BulkCreditRequest, request: Request):
+_REVOKE_ERRORS = {
+    "not_found": (404, "지급 기록을 찾을 수 없습니다"),
+    "already_revoked": (409, "이미 회수한 지급입니다"),
+    "no_free_balance": (409, "회수할 무료 잔액이 없습니다"),
+}
+
+
+@app.post("/api/admin/grants/{grant_id}/revoke")
+async def admin_revoke_grant(grant_id: int, request: Request):
     if not is_admin(request):
         return JSONResponse({"error": "관리자 권한이 필요합니다"}, status_code=403)
-    affected = admin_bulk_set_credits(body.credits, body.memo)
-    return {"ok": True, "affected": affected}
+    result = admin_ops.revoke_credit_grant(grant_id)
+    if not result["ok"]:
+        status_code, message = _REVOKE_ERRORS[result["code"]]
+        return JSONResponse({"error": message, "code": result["code"]}, status_code=status_code)
+    return result
+
+
+@app.post("/api/admin/credits/grant-all")
+async def admin_grant_all(body: CreditGrantRequest, request: Request):
+    if not is_admin(request):
+        return JSONResponse({"error": "관리자 권한이 필요합니다"}, status_code=403)
+    try:
+        result = admin_ops.grant_free_credits_to_all(body.amount, body.reason)
+    except ValueError:
+        return JSONResponse({"error": "지급 수량과 사유를 확인해주세요"}, status_code=400)
+    return {"ok": True, **result}
 
 
 @app.post("/api/admin/credits/monthly-refill")

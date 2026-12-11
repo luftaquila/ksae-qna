@@ -307,6 +307,27 @@ def init_db() -> None:
     except sqlite3.OperationalError:
         pass
 
+    # 관리자가 준 무료 이용권.  잔액을 절대값으로 덮어쓰던 "조정"을 대신한다.
+    # 지급은 무료분(credits - paid_credits)만 늘리고, 회수도 그 범위 안에서만 한다.
+    # bulk_id 는 "전체 지급" 한 번에 만들어진 행을 묶는다.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS credit_grants (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id        INTEGER NOT NULL REFERENCES users(id),
+            amount         INTEGER NOT NULL,
+            reason         TEXT    NOT NULL,
+            bulk_id        TEXT,
+            revoked_amount INTEGER NOT NULL DEFAULT 0,
+            revoked_at     TEXT,
+            created_at     TEXT    NOT NULL DEFAULT (datetime('now'))
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_credit_grants_user ON credit_grants(user_id, created_at)"
+    )
+
     # Site settings key-value table
     conn.execute(
         """
@@ -855,6 +876,7 @@ def delete_user_account(user_id: int) -> str:
         )
         conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM token_transactions WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM credit_grants WHERE user_id = ?", (user_id,))
         conn.execute(
             """UPDATE users
                   SET credits = 0, paid_credits = 0,
@@ -1673,63 +1695,6 @@ def get_user_token_usage_by_model(user_id: int) -> list[dict]:
     ).fetchall()
     conn.close()
     return [dict(r) for r in rows]
-
-
-def admin_set_credits(user_id: int, credits: int, memo: str = "관리자 조정") -> int | None:
-    """Set a user's credits to an absolute value and record the delta as an admin transaction."""
-    conn = _get_conn()
-    row = conn.execute("SELECT credits FROM users WHERE id = ?", (user_id,)).fetchone()
-    if not row:
-        conn.close()
-        return None
-
-    old_credits = row["credits"]
-    delta = credits - old_credits
-
-    if delta == 0:
-        conn.close()
-        return credits
-
-    # 총 잔액을 맞추되 paid_credits <= credits 를 깨지 않는다.
-    conn.execute(
-        """UPDATE users
-              SET credits = ?, paid_credits = MIN(paid_credits, ?), updated_at = datetime('now')
-            WHERE id = ?""",
-        (credits, credits, user_id),
-    )
-    conn.execute(
-        "INSERT INTO token_transactions (user_id, amount, type, memo) VALUES (?, ?, ?, ?)",
-        (user_id, delta, "admin", memo),
-    )
-    conn.commit()
-    conn.close()
-    return credits
-
-
-def admin_bulk_set_credits(credits: int, memo: str = "관리자 일괄 조정") -> int:
-    """Set all users' credits to an absolute value and record the delta for each. Returns affected count."""
-    conn = _get_conn()
-    # 탈퇴한 계정은 건드리지 않는다 — 되살아날 때 그 이용권을 그대로 받게 된다.
-    rows = conn.execute("SELECT id, credits FROM users WHERE deleted_at IS NULL").fetchall()
-    affected = 0
-    for r in rows:
-        delta = credits - r["credits"]
-        if delta == 0:
-            continue
-        conn.execute(
-            """UPDATE users
-                  SET credits = ?, paid_credits = MIN(paid_credits, ?), updated_at = datetime('now')
-                WHERE id = ?""",
-            (credits, credits, r["id"]),
-        )
-        conn.execute(
-            "INSERT INTO token_transactions (user_id, amount, type, memo) VALUES (?, ?, ?, ?)",
-            (r["id"], delta, "admin", memo),
-        )
-        affected += 1
-    conn.commit()
-    conn.close()
-    return affected
 
 
 def list_all_sessions(user_id: int | None = None) -> list[dict]:

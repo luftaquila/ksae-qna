@@ -127,3 +127,27 @@ def test_business_fields_save_one_at_a_time(ids):
     assert response.json()["saved"] == ["biz_name"]
     assert auth.get_site_setting("biz_name") == "상호"
     assert auth.get_site_setting("biz_tel") == "010-0000-0000"
+
+
+def test_the_absolute_overwrite_routes_are_gone(ids):
+    assert _call("PATCH", f"/api/admin/users/{ids['user']}/credits", ids["admin"], json={"credits": 0}).status_code in (404, 405)
+    assert _call("POST", "/api/admin/credits/bulk", ids["admin"], json={"credits": 0}).status_code in (404, 405)
+    assert _balance(ids["user"]) == (12, 10)
+
+
+def test_grant_and_revoke_through_the_api(ids):
+    granted = _call("POST", f"/api/admin/users/{ids['user']}/grants", ids["admin"], json={"amount": 5, "reason": "보상"})
+    assert granted.status_code == 200
+    assert _balance(ids["user"]) == (17, 10)
+
+    blank = _call("POST", f"/api/admin/users/{ids['user']}/grants", ids["admin"], json={"amount": 5, "reason": "   "})
+    assert blank.status_code == 400
+
+    grant_id = granted.json()["grant_id"]
+    revoked = _call("POST", f"/api/admin/grants/{grant_id}/revoke", ids["admin"])
+    assert revoked.status_code == 200 and revoked.json()["revoked"] == 5
+    again = _call("POST", f"/api/admin/grants/{grant_id}/revoke", ids["admin"])
+    assert again.status_code == 409
+
+    everyone = _call("POST", "/api/admin/credits/grant-all", ids["admin"], json={"amount": 2, "reason": "점검"})
+    assert everyone.json()["affected_users"] == 2

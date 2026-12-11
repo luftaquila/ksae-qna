@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from src import auth
+from src import admin, auth
 
 
 def _init_test_db(tmp_path, monkeypatch) -> None:
@@ -279,7 +279,7 @@ def test_a_withdrawn_account_leaves_the_admin_user_list(tmp_path, monkeypatch):
 
 # 되살아날 때 그 이용권을 그대로 받게 되므로, 탈퇴 계정은 충전 대상이 아니다.
 # 월 충전은 매달 저절로 돌기 때문에 이걸 놓치면 구멍이 자동으로 다시 열린다.
-def test_a_withdrawn_account_is_not_refilled_or_bulk_adjusted(tmp_path, monkeypatch):
+def test_a_withdrawn_account_is_not_refilled_or_bulk_granted(tmp_path, monkeypatch):
     from datetime import datetime
 
     _init_test_db(tmp_path, monkeypatch)
@@ -294,7 +294,8 @@ def test_a_withdrawn_account_is_not_refilled_or_bulk_adjusted(tmp_path, monkeypa
     )
     assert applied["affected_users"] == 0
 
-    auth.admin_bulk_set_credits(50)
+    granted = admin.grant_free_credits_to_all(50, "점검 보상")
+    assert granted["affected_users"] == 0
 
     revived = auth.get_or_create_user(
         "google-bye", "bye@example.com", "bye", None,
