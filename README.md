@@ -6,7 +6,7 @@ KSAE(한국자동차공학회) 대학생 자작자동차대회 Q&A 게시판을 
 
 - **Q&A 게시판 크롤링** — KSAE 자작자동차대회 Q&A 게시판의 질문/답변을 자동 수집
 - **벡터 검색 기반 답변** — BGE-M3 임베딩 + Qdrant 벡터 DB로 질문과 관련된 기존 Q&A, 규정집, AARK 지식베이스 검색
-- **고정 모델 라우팅** — Gemini Flash의 공급자 관리 `latest` 별칭을 기본으로 사용하고 실패하면 Gemini Pro의 `latest` 별칭으로 자동 전환
+- **고정 모델 라우팅** — 버전을 고정한 Gemini Flash 체인(`gemini-3.8-flash` → `gemini-3.6-flash` → `gemini-3.5-flash-lite`)을 순서대로 시도하고, 첫 토큰 전에 실패하거나 45초 안에 답이 시작되지 않으면 다음 모델로 전환
 - **실시간 스트리밍** — SSE 기반 토큰 단위 스트리밍 응답
 - **Google OAuth 인증** — 사용자 인증 및 질문당 이용권 1장 기반 사용량 관리
 - **마이페이지 통계** — 누적 대화·질문·이용권 사용/환불 및 입력·출력·추론 토큰 확인
@@ -66,7 +66,7 @@ python server.py
 | `HTTPS_ONLY` | | `true` 설정 시 Secure 쿠키 활성화 |
 | `APP_VERSION` | | `/api/health`에 표시할 빌드 식별자 |
 
-`/live`는 프로세스 생존 여부, `/ready`는 SQLite·Qdrant·모델 가용성을 확인합니다. `/api/health`에서는 모델이 실제로 해결된 버전과 프롬프트 버전도 확인할 수 있습니다.
+`/live`는 프로세스 생존 여부, `/ready`는 SQLite 연결만 확인합니다. Qdrant·모델 가용성은 `/api/health`에서 확인하며(문제가 있으면 `degraded`), 모델이 실제로 해결된 버전과 프롬프트 버전도 여기서 볼 수 있습니다.
 
 ## 데이터 파이프라인
 
@@ -166,6 +166,18 @@ stdin/stdout JSON-RPC 프로토콜로 통신합니다. Claude Desktop 설정 예
 }
 ```
 
+## 검색·답변 평가
+
+`bench/`에 검색 비교와 답변 품질 평가 스크립트가 있습니다. 사용법과 측정 결과는 `bench/README.md`를 참고하세요.
+
+```sh
+# Q&A 게시판 공식 답변을 정답으로 실제 파이프라인을 채점 (원본 글은 검색에서 제외)
+QDRANT_API_KEY=... GOOGLE_API_KEY=... \
+python bench/answer_eval.py --n 20 --since 2022-01-01 --out bench/output/eval.jsonl
+```
+
+문항마다 Gemini를 세 번(답변·재순위·채점) 호출하므로 무료 티어 키에서는 `--n`을 작게 잡으세요.
+
 ## 프로젝트 구조
 
 ```
@@ -179,6 +191,7 @@ stdin/stdout JSON-RPC 프로토콜로 통신합니다. Claude Desktop 설정 예
 │   ├── chunker.py      # 텍스트 청킹
 │   ├── embedder.py     # BGE-M3 임베딩
 │   └── uploader.py     # Qdrant 업로드
+├── bench/              # 검색 비교·답변 품질 평가
 ├── static/             # 프론트엔드 (바닐라 JS)
 ├── data/               # 런타임 데이터 (.gitignore)
 ├── Dockerfile
