@@ -238,14 +238,24 @@ class ModelToggleRequest(BaseModel):
 
 
 class SiteSettingsRequest(BaseModel):
-    default_credits: int = Field(..., ge=0, le=10000)
+    """보낸 필드만 저장한다.
+
+    관리자 화면이 설정을 못 읽은 상태에서 저장하면 화면의 기본값이 실제 값을
+    덮어쓴다. 무제한 모드는 기본값 False 가 켜진 모드를 몰래 끄기까지 했다.
+    그래서 모든 필드를 선택으로 두고, 바꾼 필드만 받는다.
+    """
+
+    default_credits: int | None = Field(default=None, ge=0, le=10000)
     monthly_refill_credits: int | None = Field(default=None, ge=0, le=10000)
-    low_credit_threshold: int = Field(..., ge=0, le=10000)
-    unlimited_credits: bool = Field(default=False)
+    low_credit_threshold: int | None = Field(default=None, ge=0, le=10000)
+    unlimited_credits: bool | None = None
     credit_unit_price: int | None = Field(default=None, ge=1, le=1000000)
     credit_max_quantity: int | None = Field(default=None, ge=1, le=100000)
     # 상한 90일은 나이스페이 입점기준이다. 넘기면 심사에서 판매불가 판정을 받는다.
     credit_validity_days: int | None = Field(default=None, ge=1, le=90)
+    payment_fee_rate: float | None = Field(default=None, ge=0, le=20)
+    # null 을 보내면 환율을 지운다(비용을 달러로 표시).
+    usd_krw_rate: float | None = Field(default=None, gt=0, le=100000)
     business: dict[str, str] | None = None
 
 
@@ -1147,26 +1157,43 @@ async def admin_get_settings(request: Request):
     return {"settings": get_all_site_settings()}
 
 
+_INT_SETTINGS = (
+    "default_credits",
+    "monthly_refill_credits",
+    "low_credit_threshold",
+    "credit_unit_price",
+    "credit_max_quantity",
+    "credit_validity_days",
+)
+
+
 @app.patch("/api/admin/settings")
 async def admin_update_settings(body: SiteSettingsRequest, request: Request):
     if not is_admin(request):
         return JSONResponse({"error": "관리자 권한이 필요합니다"}, status_code=403)
-    set_site_setting("default_credits", str(body.default_credits))
-    if body.monthly_refill_credits is not None:
-        set_site_setting("monthly_refill_credits", str(body.monthly_refill_credits))
-    set_site_setting("low_credit_threshold", str(body.low_credit_threshold))
-    set_site_setting("unlimited_credits", str(body.unlimited_credits).lower())
-    if body.credit_unit_price is not None:
-        set_site_setting("credit_unit_price", str(body.credit_unit_price))
-    if body.credit_max_quantity is not None:
-        set_site_setting("credit_max_quantity", str(body.credit_max_quantity))
-    if body.credit_validity_days is not None:
-        set_site_setting("credit_validity_days", str(body.credit_validity_days))
+    sent = body.model_fields_set
+    saved: list[str] = []
+    for key in _INT_SETTINGS:
+        value = getattr(body, key)
+        if key in sent and value is not None:
+            set_site_setting(key, str(value))
+            saved.append(key)
+    if "unlimited_credits" in sent and body.unlimited_credits is not None:
+        set_site_setting("unlimited_credits", str(body.unlimited_credits).lower())
+        saved.append("unlimited_credits")
+    if "payment_fee_rate" in sent and body.payment_fee_rate is not None:
+        set_site_setting("payment_fee_rate", f"{body.payment_fee_rate:g}")
+        saved.append("payment_fee_rate")
+    if "usd_krw_rate" in sent:
+        rate = body.usd_krw_rate
+        set_site_setting("usd_krw_rate", "" if rate is None else f"{rate:g}")
+        saved.append("usd_krw_rate")
     if body.business is not None:
         for key, value in body.business.items():
             if key in payments.BUSINESS_SETTING_KEYS:
-                set_site_setting(key, str(value)[:200])
-    return {"ok": True, "settings": get_all_site_settings()}
+                set_site_setting(key, str(value).strip()[:200])
+                saved.append(key)
+    return {"ok": True, "saved": saved, "settings": get_all_site_settings()}
 
 
 @app.get("/api/admin/payments")

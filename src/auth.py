@@ -370,6 +370,10 @@ _SITE_DEFAULTS: dict[str, str] = {
     # 결제 (src/payments.py).  단가 x 수량으로 금액을 계산한다.
     "credit_unit_price": "100",
     "credit_max_quantity": "1000",
+    # 관리자 매출 화면용.  결제 수수료율(%)은 추정치이고, 환율은 일부러 기본값이
+    # 없다 — 비어 있으면 비용을 달러로만 보여준다.
+    "payment_fee_rate": "3.5",
+    "usd_krw_rate": "",
     # 전자상거래법 제10조·제12조 표시사항.  /policy 가 이 값을 그대로 렌더한다.
     # 관리자 화면에서 덮어쓸 수 있고, 빈 값이면 "미등록"으로 표시된다.
     "biz_name": "하라는코딩은안하고",
