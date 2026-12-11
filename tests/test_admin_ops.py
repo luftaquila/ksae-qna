@@ -181,3 +181,10 @@ def test_grant_to_all_skips_withdrawn_accounts_and_shares_one_batch(db):
     assert _balance(gone) == (0, 0)
     bulk_ids = {admin.list_credit_grants(uid)[0]["bulk_id"] for uid in (a, b)}
     assert bulk_ids == {result["bulk_id"]}
+
+
+def test_overview_new_users_ignores_withdrawn_accounts(db):
+    _add_user("stay")
+    _add_user("gone", deleted=True)
+    stats = auth.get_admin_overview_stats(30)
+    assert stats["users"]["new_users"] == stats["users"]["total_users"] == 1

@@ -1505,8 +1505,10 @@ def get_admin_overview_stats(
         """,
         (low_credit_threshold,),
     ).fetchone()
+    # 사용자 수와 같은 기준으로 센다.  탈퇴한 계정을 넣으면 신규 가입이 전체
+    # 사용자보다 많아 보이는 기간이 생긴다.
     new_users = conn.execute(
-        f"SELECT COUNT(*) AS count FROM users WHERE 1=1{period_sql('created_at')}",
+        f"SELECT COUNT(*) AS count FROM users WHERE deleted_at IS NULL{period_sql('created_at')}",
         period_params,
     ).fetchone()["count"]
     active_users = conn.execute(
