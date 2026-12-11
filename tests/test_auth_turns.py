@@ -184,6 +184,8 @@ def test_history_leaves_out_failed_turns(tmp_path, monkeypatch):
         _finish_turn(turn_id, assistant["id"], status)
     pending = auth.add_message(session_id, "user", "진행 중 질문", turn_id="pending-1")
     auth.create_chat_turn("pending-1", session_id, pending["id"], "진행 중 질문", "m", prompt_version="t")
+    # 턴 기록이 실패한 요청: 메시지는 turn_id 를 갖지만 chat_turns 행이 없다.
+    auth.add_message(session_id, "user", "턴 기록 실패 질문", turn_id="never-recorded")
 
     history = auth.get_history_messages(session_id)
 

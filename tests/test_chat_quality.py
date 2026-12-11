@@ -581,7 +581,7 @@ def test_failure_before_the_first_token_steps_down_one_generation(monkeypatch):
     async def no_rerank(_query, sources, _limit, _search_query=None):
         return sources
 
-    async def fake_stream(_contents, model_key, fallback_from=None):
+    async def fake_stream(_contents, model_key, fallback_from=None, **_kwargs):
         if model_key == chat.MODEL_CHAIN[0]:
             yield f'event: model\ndata: {{"resolved_model":"{model_key}"}}\n\n'
             error = {"provider": "gemini", "code": "rate_limited", "message": "retry in 47s"}
@@ -624,7 +624,7 @@ def test_the_next_generation_is_used_directly_when_the_newest_is_unavailable(mon
 
     called = []
 
-    async def fake_stream(_contents, model_key, fallback_from=None):
+    async def fake_stream(_contents, model_key, fallback_from=None, **_kwargs):
         called.append((model_key, fallback_from))
         yield 'event: token\ndata: "대체 응답"\n\n'
         yield f'event: usage\ndata: {{"resolved_model":"{model_key}"}}\n\n'
@@ -682,7 +682,7 @@ def _routing_harness(monkeypatch, fake_stream, available=None):
 def test_the_chain_walks_down_one_generation_at_a_time(monkeypatch):
     called = []
 
-    async def fake_stream(_contents, model_key, fallback_from=None):
+    async def fake_stream(_contents, model_key, fallback_from=None, **_kwargs):
         called.append((model_key, fallback_from))
         if model_key != chat.MODEL_CHAIN[-1]:
             yield 'event: error\ndata: {"provider":"gemini","code":"rate_limited"}\n\n'
@@ -703,7 +703,7 @@ def test_the_chain_walks_down_one_generation_at_a_time(monkeypatch):
 def test_the_last_generations_error_reaches_the_user(monkeypatch):
     called = []
 
-    async def fake_stream(_contents, model_key, fallback_from=None):
+    async def fake_stream(_contents, model_key, fallback_from=None, **_kwargs):
         called.append(model_key)
         yield 'event: error\ndata: {"provider":"gemini","code":"rate_limited"}\n\n'
 
@@ -718,7 +718,7 @@ def test_the_last_generations_error_reaches_the_user(monkeypatch):
 def test_a_failure_after_the_first_token_is_not_retried(monkeypatch):
     called = []
 
-    async def fake_stream(_contents, model_key, fallback_from=None):
+    async def fake_stream(_contents, model_key, fallback_from=None, **_kwargs):
         called.append(model_key)
         yield 'event: token\ndata: "앞부분"\n\n'
         yield 'event: error\ndata: {"provider":"gemini","code":"provider_error"}\n\n'
@@ -1046,7 +1046,7 @@ def test_eval_can_exclude_the_source_qna_post(monkeypatch):
         seen["sources"] = sources
         return sources
 
-    async def fake_stream(_contents, model_key, fallback_from=None):
+    async def fake_stream(_contents, model_key, fallback_from=None, **_kwargs):
         yield 'event: token\ndata: "답"\n\n'
         yield f'event: usage\ndata: {{"resolved_model":"{model_key}"}}\n\n'
 
@@ -1196,3 +1196,136 @@ def test_part_number_match_is_whole_token():
     assert chat._contains_code_token("규격(m8)", "M8")
     assert not chat._contains_code_token("M80 볼트", "M8")
     assert not chat._contains_code_token("gQgCO0M8xYz", "M8")
+
+
+# 체인 마지막 모델은 넘길 곳이 없어 45초 기한이 답을 버리는 일만 한다.
+def test_only_the_last_model_gets_the_long_first_text_deadline(monkeypatch):
+    deadlines = []
+
+    async def fake_stream(_contents, model_key, fallback_from=None, first_text_timeout_s=None):
+        deadlines.append((model_key, first_text_timeout_s))
+        if model_key != chat.MODEL_CHAIN[-1]:
+            yield 'event: error\ndata: {"provider":"gemini","code":"timeout"}\n\n'
+            return
+        yield 'event: token\ndata: "답"\n\n'
+
+    _routing_harness(monkeypatch, fake_stream)
+
+    assert deadlines == [
+        (chat.MODEL_CHAIN[0], None),
+        (chat.MODEL_CHAIN[1], None),
+        (chat.MODEL_CHAIN[2], chat.LAST_MODEL_FIRST_TOKEN_TIMEOUT_S),
+    ]
+
+
+def test_a_longer_first_text_deadline_lets_slow_thinking_finish(monkeypatch):
+    monkeypatch.setattr(chat, "FIRST_TOKEN_TIMEOUT_S", 0.05)
+
+    async def chunks():
+        await asyncio.sleep(0.2)
+        yield _chunk("생각이 긴 답", finish_reason="STOP")
+
+    _fake_stream_client(monkeypatch, chunks)
+
+    async def run():
+        return [e async for e in chat._stream_gemini(["질문"], chat.MODEL_CHAIN[-1], first_text_timeout_s=2)]
+
+    events = asyncio.run(run())
+    assert _event(events, "token") == ["생각이 긴 답"]
+    assert not _event(events, "error")
+
+
+def test_a_timed_out_stream_is_closed_before_the_error_is_yielded(monkeypatch):
+    monkeypatch.setattr(chat, "FIRST_TOKEN_TIMEOUT_S", 0.05)
+    closed = []
+
+    class SilentStream:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            await asyncio.sleep(5)
+
+        async def aclose(self):
+            closed.append(True)
+
+    class FakeModels:
+        @staticmethod
+        async def generate_content_stream(**_kwargs):
+            return SilentStream()
+
+    monkeypatch.setattr(chat, "_gemini", SimpleNamespace(aio=SimpleNamespace(models=FakeModels())))
+
+    async def first_event():
+        stream = chat._stream_gemini(["질문"], chat.MODEL_CHAIN[0])
+        event = await anext(stream)
+        return event, list(closed)
+
+    event, closed_at_error = asyncio.run(first_event())
+    assert event.startswith("event: error")
+    assert closed_at_error == [True]
+
+
+# "3D프린터", "12V 배터리" 같은 단위 토큰은 흔해서 하한을 풀면 관련 없는 글이 후보를 채운다.
+def test_measurement_tokens_do_not_lift_the_cosine_floor(monkeypatch):
+    points = [
+        SimpleNamespace(vector=[1.0, 0.0], score=0.1, payload={"id": 1, "title": "a", "content": "[질문] 3D프린터 출력물\n[답변]\n가능"}),
+        SimpleNamespace(vector=[1.0, 0.0], score=0.1, payload={"id": 2, "title": "b", "content": "[질문] UL94 12V 배터리\n[답변]\n가능"}),
+        SimpleNamespace(vector=[1.0, 0.0], score=0.1, payload={"id": 3, "title": "c", "content": "[질문] UL94 난연\n[답변]\n가능"}),
+    ]
+
+    class FakeQdrant:
+        def query_points(self, **_kwargs):
+            return SimpleNamespace(points=points)
+
+    monkeypatch.setattr(chat, "_qdrant", FakeQdrant())
+
+    def search(query):
+        hits = chat._search_collection([0.0, 1.0], chat.COLLECTIONS["qna"], 5, 0.5, None, query_text=query)
+        return [hit["post_id"] for hit in hits]
+
+    assert search("3D프린터로 만든 부품 난연 규정") == []
+    assert search("UL94 12V 배터리 케이스") == [2, 3]
+    assert chat._floor_exempt_tokens("3D 12V 600V 10mm 80kW 110dBC M8 UL94 V-0 6910ZZ") == ["M8", "UL94", "V-0", "6910ZZ"]
+
+
+def test_dense_fallback_keeps_the_cosine_floor(monkeypatch):
+    class FlakyQdrant:
+        def query_points(self, **kwargs):
+            if "prefetch" in kwargs:
+                raise RuntimeError("text index missing")
+            return SimpleNamespace(points=[
+                SimpleNamespace(vector=None, score=0.9, payload={"id": 1, "title": "a", "content": "[질문] q\n[답변]\n가까움"}),
+                SimpleNamespace(vector=None, score=0.1, payload={"id": 2, "title": "b", "content": "[질문] q\n[답변]\n먼 글"}),
+            ])
+
+    monkeypatch.setattr(chat, "_qdrant", FlakyQdrant())
+    errors = {}
+    hits = chat._search_collection(
+        [1.0], chat.COLLECTIONS["qna"], 5, 0.5, None, query_text="방화벽 재질", error_sink=errors
+    )
+
+    assert [hit["post_id"] for hit in hits] == [1]
+    assert "degraded to dense" in errors[chat.COLLECTIONS["qna"]]
+
+
+def test_rerank_status_is_null_when_there_is_nothing_to_rerank(monkeypatch):
+    async def no_rewrite(_query, _history):
+        return None
+
+    async def fake_stream(_contents, model_key, fallback_from=None, **_kwargs):
+        yield 'event: token\ndata: "답"\n\n'
+
+    one = [{"source": "a", "content": "a", "url": "", "score": 0.9, "collection": "qna", "post_id": 1, "source_key": "a"}]
+    monkeypatch.setattr(chat, "_rewrite_query", no_rewrite)
+    monkeypatch.setattr(chat, "_stream_gemini", fake_stream)
+    monkeypatch.setattr(
+        chat, "search_with_metadata", lambda *_a, **_k: (list(one), {"status": "ok", "failed_collections": {}})
+    )
+    monkeypatch.setattr(chat, "is_model_available", lambda key: True)
+
+    async def run():
+        return [e async for e in chat.search_and_stream("질문")]
+
+    retrieval = _event(asyncio.run(run()), "retrieval")[0]
+    assert retrieval["reranked"] is None

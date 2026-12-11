@@ -208,3 +208,13 @@ def test_ready_depends_only_on_the_database(ids, monkeypatch):
     down = _call("GET", "/ready", ids["user"])
     assert down.status_code == 503
     assert down.json()["status"] == "not_ready"
+
+
+# 부분 실패 턴은 기록에 남지만, 끝에 붙은 오류·중단 안내는 이전 답변의 일부가 아니다.
+def test_history_drops_status_notices_from_assistant_text():
+    partial = "부분 답변입니다.\n\n---\n*Gemini 서버가 일시적으로 과부하 상태입니다. 잠시 후 다시 시도해주세요.*"
+    truncated = "긴 답변\n\n---\n*답변이 길이 제한에 걸려 여기서 끊겼습니다.*\n\n---\n*오류*"
+
+    assert server._without_status_notices(partial) == "부분 답변입니다."
+    assert server._without_status_notices(truncated) == "긴 답변"
+    assert server._without_status_notices("표 아래 *강조*") == "표 아래 *강조*"

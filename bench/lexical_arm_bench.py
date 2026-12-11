@@ -4,7 +4,7 @@
 the whole question as that text, a sentence such as "UL94 V-0 써도 되나요?"
 matches nothing, so the lexical arm never fires for the part numbers that need
 it most.  This bench asks part-number questions as sentences and compares
-three variants of ``search_with_metadata``:
+four variants of ``search_with_metadata``:
 
   dense        no full-text arm
   whole        full-text arm with the whole query (the behaviour before 2026-12)
@@ -74,7 +74,8 @@ def sample_tokens(contents: list[str], n: int, rng: random.Random, max_df: int) 
         if chat._looks_encoded(content):
             continue  # base64 runs look like part numbers but are never sources
         for token in set(ORIGINAL_CODE_TOKENS(content)):
-            if len(token) >= 3:
+            # part numbers only: measurements (355mm, 500cc) never lift the floor
+            if len(token) >= 3 and not chat._MEASUREMENT_TOKEN_RE.fullmatch(token):
                 df[token] += 1
     candidates = sorted(token for token, count in df.items() if count <= max_df)
     rng.shuffle(candidates)
@@ -134,7 +135,7 @@ ORIGINAL_CONTAINS = chat._contains_code_token
 
 
 class _MemoEncoder:
-    """Each query is embedded once and reused by all three variants."""
+    """Each query is embedded once and reused by every variant."""
 
     def __init__(self, model):
         self._model = model

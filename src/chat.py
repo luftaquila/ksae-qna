@@ -90,6 +90,9 @@ RERANK_MIN_KEEP = 3
 # 첫 토큰 상한 45초: 성공한 턴의 생성 첫 토큰은 p50 5.7초, p90 24초, p95 94초였다(2026-09~12).
 # p95 쪽은 응답이 멈췄다가 늦게 나온 턴이다.
 FIRST_TOKEN_TIMEOUT_S = 45
+# 체인의 마지막 모델은 넘길 곳이 없다.  45초에 끊으면 생각이 긴 정상 답을 버리고 오류와
+# 환불만 남으므로 길게 기다린다.  멈춘 스트림이 영원히 붙잡지 않도록 상한은 둔다.
+LAST_MODEL_FIRST_TOKEN_TIMEOUT_S = 150
 CHUNK_IDLE_TIMEOUT_S = 60
 ANSWER_HTTP_TIMEOUT_MS = 180_000
 REWRITE_TIMEOUT_S = 10
@@ -468,6 +471,10 @@ def _gemini_text(chunk: Any) -> str:
         return ""
 
 
+# STOP 이 아닌 종료는 답이 끝까지 나오지 않았다는 뜻이다.
+_FINISH_OK = {None, "STOP", "FINISH_REASON_UNSPECIFIED"}
+
+
 def _finish_reason_name(response: Any) -> str | None:
     candidates = getattr(response, "candidates", None) or []
     if not candidates:
@@ -526,7 +533,7 @@ async def _generate_utility(
             continue
         finish_reason = _finish_reason_name(response)
         text = _gemini_text(response).strip()
-        if finish_reason not in (None, "STOP") or not text:
+        if finish_reason not in _FINISH_OK or not text:
             logger.warning(
                 "%s via %s unusable: finish_reason=%s text_len=%s",
                 purpose,
@@ -774,6 +781,24 @@ def _lexical_match_texts(query_text: str | None) -> list[str]:
     return texts
 
 
+# 숫자에 단위가 붙은 토큰(3D, 12V, 600V, 10mm, 80kW)은 부품 번호가 아니다.  "3D프린터"처럼
+# 흔해서, 이런 토큰으로 코사인 하한을 풀면 관련 없는 글이 후보 풀을 채운다.  전문 검색
+# arm 에는 그대로 쓰고 하한 예외에서만 뺀다.
+_MEASUREMENT_TOKEN_RE = re.compile(
+    r"\d+(?:\.\d+)?(?:d|v|kv|mv|w|kw|a|ma|mm|cm|m|km|kg|g|hz|khz|nm|cc|l|ah|mah|bar|psi|rpm|db|dbc|s|ms|h|t)",
+    re.IGNORECASE,
+)
+
+
+def _floor_exempt_tokens(query_text: str | None) -> list[str]:
+    """Part numbers whose presence lets a hit skip the cosine floor."""
+    return [
+        token
+        for token in _lexical_code_tokens(query_text)
+        if not _MEASUREMENT_TOKEN_RE.fullmatch(token)
+    ]
+
+
 def _contains_code_token(content: str, token: str) -> bool:
     """Whole-token match, so "M8" does not match "M80" or a run of base64."""
     return re.search(
@@ -863,6 +888,7 @@ def _search_collection(
     error_sink: dict[str, str] | None = None,
 ) -> list[dict]:
     """Search a single Qdrant collection and return formatted hits."""
+    degraded_to_dense = False
     try:
         if sparse is not None:
             results = _search_sparse_collection(vector, col_name, limit, qf, sparse)
@@ -917,6 +943,7 @@ def _search_collection(
                 if error_sink is not None:
                     error_sink[col_name] = f"hybrid and dense search failed: {e2}"
                 return []
+            degraded_to_dense = True
             if error_sink is not None:
                 error_sink[col_name] = f"hybrid search degraded to dense: {e}"
         else:
@@ -927,7 +954,8 @@ def _search_collection(
 
     # For hybrid (RRF) results, compute actual cosine similarity from returned vectors.
     # RRF scores are rank-based (not similarity-based) and misleading for thresholds/display.
-    is_hybrid = query_text is not None or sparse is not None
+    # 폴백한 dense 결과의 점수는 이미 코사인이다.  hybrid 로 취급하면 하한이 통째로 꺼진다.
+    is_hybrid = (query_text is not None or sparse is not None) and not degraded_to_dense
     use_cosine = False
     if is_hybrid and results.points:
         _v0 = getattr(results.points[0], 'vector', None)
@@ -941,7 +969,7 @@ def _search_collection(
     # 질문에 든 부품 번호가 모두 들어 있는 문서는 코사인이 낮아도 남긴다.  문장 질문은
     # 임베딩이 문장 전체의 뜻을 따라가서 "UL94 V-0 써도 되나요?" 와 UL94 를 다룬 글의
     # 코사인이 0.5 아래로 나오는 일이 많다.  재순위 모델이 후보 전체를 다시 본다.
-    code_tokens = _lexical_code_tokens(query_text) if query_text else []
+    code_tokens = _floor_exempt_tokens(query_text) if query_text else []
     is_qna = col_name == COLLECTIONS.get("qna")
     answered_posts = _answered_qna_posts(col_name, results.points) if is_qna else set()
 
@@ -1526,6 +1554,13 @@ def _classify_error(e: Exception, provider: str) -> str:
     return _error_details(e, provider)["user_message"]
 
 
+async def _close_stream(stream: Any) -> None:
+    aclose = getattr(stream, "aclose", None)
+    if aclose is not None:
+        with suppress(Exception):
+            await aclose()
+
+
 class _GenerationTimeout(RuntimeError):
     """The model stayed silent past a deadline.
 
@@ -1534,9 +1569,7 @@ class _GenerationTimeout(RuntimeError):
     """
 
 
-# STOP 이 아닌 종료는 답이 끝까지 나오지 않았다는 뜻이다.  그대로 두면 잘린 답이
-# 완성된 답처럼 보인다.
-_FINISH_OK = {None, "STOP", "FINISH_REASON_UNSPECIFIED"}
+# 끝까지 나오지 않은 답은 그대로 두면 완성된 답처럼 보인다.
 _FINISH_NOTICE = {"MAX_TOKENS": "답변이 길이 제한에 걸려 여기서 끊겼습니다."}
 _FINISH_NOTICE_DEFAULT = "답변 생성이 중간에 중단되었습니다."
 
@@ -1545,15 +1578,20 @@ async def _stream_gemini(
     contents: list,
     model_key: str,
     fallback_from: str | None = None,
+    first_text_timeout_s: float | None = None,
 ) -> AsyncIterator[str]:
     """Stream Gemini with structured model, error, and usage metadata.
 
     Uses the SDK's async client so that a deadline can actually cancel the
     request: a thread blocked in the sync iterator could not be interrupted.
-    Until the first visible text the model has ``FIRST_TOKEN_TIMEOUT_S`` in
-    total, so a silent model is abandoned while the chain can still fall
-    back; after that each chunk must arrive within ``CHUNK_IDLE_TIMEOUT_S``.
+    Until the first visible text the model has ``first_text_timeout_s``
+    (default ``FIRST_TOKEN_TIMEOUT_S``) in total — thinking happens in that
+    time and sends nothing — so a silent model is abandoned while the chain
+    can still fall back.  After that each chunk must arrive within
+    ``CHUNK_IDLE_TIMEOUT_S``.
     """
+    if first_text_timeout_s is None:
+        first_text_timeout_s = FIRST_TOKEN_TIMEOUT_S
     model_config = MODEL_CONFIG[model_key]
     input_tokens = 0
     output_tokens = 0
@@ -1564,15 +1602,15 @@ async def _stream_gemini(
     emitted_text = False
     stream = None
     loop = asyncio.get_running_loop()
-    first_text_deadline = loop.time() + FIRST_TOKEN_TIMEOUT_S
+    first_text_deadline = loop.time() + first_text_timeout_s
 
     async def within_deadline(make_awaitable):
         if emitted_text:
             budget = CHUNK_IDLE_TIMEOUT_S
             message = f"timeout: no chunk for {CHUNK_IDLE_TIMEOUT_S}s"
         else:
-            budget = min(CHUNK_IDLE_TIMEOUT_S, first_text_deadline - loop.time())
-            message = f"timeout: no visible text within {FIRST_TOKEN_TIMEOUT_S}s"
+            budget = first_text_deadline - loop.time()
+            message = f"timeout: no visible text within {first_text_timeout_s}s"
         if budget <= 0:
             raise _GenerationTimeout(message)
         try:
@@ -1638,13 +1676,14 @@ async def _stream_gemini(
             logger.exception("Gemini streaming error: %s", e)
         _set_model_health(model_key, False, error=str(e)[:500])
         error_data = json.dumps(_error_details(e, "Gemini"), ensure_ascii=False)
+        # 호출한 쪽은 오류를 받으면 바로 다음 모델로 넘어가고 이 제너레이터를 다시 돌리지
+        # 않는다.  멈춘 연결을 그때까지 붙잡지 않도록 먼저 닫는다.
+        await _close_stream(stream)
+        stream = None
         yield f"event: error\ndata: {error_data}\n\n"
         return
     finally:
-        aclose = getattr(stream, "aclose", None)
-        if aclose is not None:
-            with suppress(Exception):
-                await aclose()
+        await _close_stream(stream)
 
     if finish_reason not in _FINISH_OK:
         notice = _FINISH_NOTICE.get(finish_reason, _FINISH_NOTICE_DEFAULT)
@@ -2295,8 +2334,11 @@ async def search_and_stream(
     # Re-rank results for relevance
     retrieval_ms = round((time.monotonic() - retrieval_started) * 1000)
     rerank_started = time.monotonic()
+    candidate_count = len(sources)
     sources = await _rerank_results(query, sources, limit, search_query if rewritten else None)
     rerank_ms = round((time.monotonic() - rerank_started) * 1000)
+    # 후보가 0~1개면 재순위를 부르지 않는다.  실패(false)와 구분해 null 로 둔다.
+    reranked = any("rerank_score" in source for source in sources) if candidate_count > 1 else None
 
     retrieval_event = {
         **retrieval_meta,
@@ -2304,7 +2346,7 @@ async def search_and_stream(
         "category": category,
         "retrieval_ms": retrieval_ms,
         "rerank_ms": rerank_ms,
-        "reranked": any("rerank_score" in source for source in sources),
+        "reranked": reranked,
         "result_count": len(sources),
     }
     yield f"event: retrieval\ndata: {json.dumps(retrieval_event, ensure_ascii=False)}\n\n"
@@ -2354,6 +2396,7 @@ async def search_and_stream(
                 contents,
                 attempt,
                 fallback_from=available_chain[0] if index else None,
+                first_text_timeout_s=None if has_next else LAST_MODEL_FIRST_TOKEN_TIMEOUT_S,
             ):
                 if event.startswith("event: token"):
                     emitted_text = True

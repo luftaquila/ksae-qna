@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import secrets
 import time
 import uuid
@@ -693,6 +694,19 @@ async def collections_list():
     return {"collections": get_public_collections()}
 
 
+# 답변 끝의 "\n\n---\n*…*" 는 오류·중단 안내다(아래 consume_llm 과 chat._FINISH_NOTICE).
+# 대화 기록에 남기면 다음 질문에서 모델이 그 안내를 자기 답의 일부로 읽는다.
+_STATUS_NOTICE_TAIL = re.compile(r"\n+---\n\*[^*\n]+\*\s*$")
+
+
+def _without_status_notices(text: str) -> str:
+    while True:
+        stripped = _STATUS_NOTICE_TAIL.sub("", text)
+        if stripped == text:
+            return text.rstrip()
+        text = stripped
+
+
 @app.post("/api/chat")
 async def chat(request: Request, req: ChatRequest):
     user = get_current_user(request)
@@ -731,7 +745,10 @@ async def chat(request: Request, req: ChatRequest):
         history = []
         if req.session_id:
             for msg in get_history_messages(session_id):
-                history.append({"role": msg["role"], "content": msg["content"]})
+                content = msg["content"]
+                if msg["role"] == "assistant":
+                    content = _without_status_notices(content)
+                history.append({"role": msg["role"], "content": content})
 
         turn_id = uuid.uuid4().hex
         user_message = add_message(session_id, "user", req.query, turn_id=turn_id)
