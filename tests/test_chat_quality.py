@@ -175,7 +175,7 @@ def test_master_rules_chip_expands_only_to_available_detail_collections(monkeypa
     finally:
         chat._qdrant = original_qdrant
 
-    assert "rules" in expanded
+    assert "rules" not in expanded
     assert expected_formula_detail in expanded
     assert expected_hidden_detail not in expanded
 
@@ -203,36 +203,7 @@ def test_collection_discovery_failure_exposes_stable_sources_only(monkeypatch):
 
     public_keys = [item["key"] for item in chat.get_public_collections()]
     assert public_keys == ["rules", "qna", "kb"]
-    assert chat.expand_collection_keys(["rules"]) == ["rules"]
-
-
-def test_legacy_rules_collection_is_not_filtered(monkeypatch):
-    captured_filters: dict[str, object] = {}
-    detail_collection = chat.COLLECTIONS["rules-formula-event-operation-2026"]
-
-    class FakeEmbedding:
-        def encode(self, _query):
-            return SimpleNamespace(tolist=lambda: [1.0])
-
-    def fake_search(_vector, collection_name, _limit, _min_score, query_filter, *_args):
-        captured_filters[collection_name] = query_filter
-        return []
-
-    monkeypatch.setattr(chat, "_model", FakeEmbedding())
-    monkeypatch.setattr(chat, "_search_collection", fake_search)
-    monkeypatch.setattr(chat, "_get_available_collections", lambda: {detail_collection})
-    chat._search_cache.clear()
-
-    chat.search_with_metadata(
-        "formula 차량기술규정 제1조",
-        collections=["rules"],
-        category=None,
-        confidence=None,
-        min_per_collection=0,
-    )
-
-    assert captured_filters[chat.COLLECTIONS["rules"]] is None
-    assert captured_filters[detail_collection] is not None
+    assert chat.expand_collection_keys(["rules"]) == []
 
 
 def test_master_rules_search_passes_global_competition_filter_to_other_collection(monkeypatch):
@@ -739,25 +710,14 @@ def _available(*collection_keys):
     return {chat.COLLECTIONS[key] for key in collection_keys}
 
 
-# 2026 Formula 차량기술규정 v2 가 있으면 연도 없는 예전 규정집은 같은 규정의 다른 판이라
-# 같이 검색하면 옛 조항과 새 조항이 한 답에 섞인다.
-def test_legacy_rules_are_dropped_once_the_2026_formula_technical_rules_exist():
-    available = _available("qna", "kb", chat.LEGACY_RULES_SUCCESSOR_KEY)
+# `rules` 는 칩 키일 뿐 컬렉션이 아니다. 펼치면 Qdrant 에 있는 규정 컬렉션만 남는다.
+def test_rules_chip_expands_to_available_rule_collections_only():
+    detail_key = "rules-formula-vehicle-technical-2026"
+    available = _available("qna", "kb", detail_key)
 
-    default_keys = chat.expand_collection_keys(None, available)
-    chip_keys = chat.expand_collection_keys(["rules"], available)
-
-    assert "rules" not in default_keys
-    assert chat.LEGACY_RULES_SUCCESSOR_KEY in default_keys
-    assert "rules" not in chip_keys
-    assert chat.LEGACY_RULES_SUCCESSOR_KEY in chip_keys
-
-
-def test_legacy_rules_stay_while_the_successor_is_missing():
-    available = _available("qna", "kb", "rules")
-
-    assert "rules" in chat.expand_collection_keys(None, available)
-    assert "rules" in chat.expand_collection_keys(["rules"], available)
+    assert "rules" not in chat.COLLECTIONS
+    assert chat.expand_collection_keys(None, available) == ["qna", "kb", detail_key]
+    assert chat.expand_collection_keys(["rules"], available) == [detail_key]
 
 
 # 문장 전체를 MatchText 에 넣으면 모든 단어가 들어 있는 점만 맞아서 실제 질문 대부분이

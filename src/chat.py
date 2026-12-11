@@ -106,15 +106,12 @@ EMBEDDING_MODEL = "BAAI/bge-m3"
 
 def _build_collection_registry() -> dict[str, dict]:
     registry: dict[str, dict] = {
+        # 규정 칩. 자기 컬렉션은 없고, 고르면 아래 연도별 규정 컬렉션 중 Qdrant 에 있는 것으로 펼친다.
         "rules": {
-            "collection": "ksae-formula-rules",
             "label": "규정",
             "description": "2026 대회 규정 전체 (Formula/Baja/EV)",
             "authority": "공식",
             "source_type": "rules",
-            "competition": "formula",
-            "document_type": "vehicle-technical",
-            "supports_filters": False,
             "year": RULES_COLLECTION_YEAR,
         },
         "qna": {
@@ -154,7 +151,7 @@ def _build_collection_registry() -> dict[str, dict]:
 
 
 COLLECTION_REGISTRY: dict[str, dict] = _build_collection_registry()
-COLLECTIONS = {key: meta["collection"] for key, meta in COLLECTION_REGISTRY.items()}
+COLLECTIONS = {key: meta["collection"] for key, meta in COLLECTION_REGISTRY.items() if "collection" in meta}
 RULE_COLLECTION_NAMES = tuple(
     meta["collection"]
     for key, meta in COLLECTION_REGISTRY.items()
@@ -180,8 +177,6 @@ def _is_active_rule_collection_key(
     available_collections: set[str] | None = None,
 ) -> bool:
     """Return True if a rules key is backed by an existing collection."""
-    if collection_key == "rules":
-        return True
     meta = COLLECTION_REGISTRY.get(collection_key)
     if not meta or meta.get("source_type") != "rules" or not meta.get("supports_filters", False):
         return True
@@ -208,18 +203,6 @@ def get_public_collections() -> list[dict[str, Any]]:
     ]
 
 
-# 예전 `ksae-formula-rules` 는 Formula 차량기술규정 하나를 연도 표기 없이 담고 있다.
-# 같은 규정집의 2026 컬렉션이 있으면 둘이 함께 검색돼 같은 조항이 근거 슬롯을 두 번
-# 차지했다(2026-09~12 답변 80건 중 20건).  예전 컬렉션은 종목 필터·규정 가중치에서도
-# 빠져 있으므로, 후속 컬렉션이 있을 때는 검색하지 않는다.
-LEGACY_RULES_SUCCESSOR_KEY = f"rules-formula-vehicle-technical-{RULES_COLLECTION_YEAR}"
-
-
-def _legacy_rules_superseded(available_collections: set[str] | None) -> bool:
-    successor = COLLECTION_REGISTRY.get(LEGACY_RULES_SUCCESSOR_KEY)
-    return bool(successor and available_collections and successor["collection"] in available_collections)
-
-
 def expand_collection_keys(
     collections: list[str] | None,
     available_collections: set[str] | None = None,
@@ -228,23 +211,17 @@ def expand_collection_keys(
     expanded: list[str] = []
     if available_collections is None:
         available_collections = _get_available_collections()
-    legacy_superseded = _legacy_rules_superseded(available_collections)
 
     if not collections:
         return [
             key
             for key in COLLECTIONS
             if _is_active_rule_collection_key(key, available_collections)
-            and not (key == "rules" and legacy_superseded)
         ]
 
     for key in collections:
         if key == "rules":
-            if not legacy_superseded:
-                expanded.append("rules")
             for detail_key, detail_meta in COLLECTION_REGISTRY.items():
-                if detail_key == "rules":
-                    continue
                 if detail_meta.get("source_type") != "rules" or not detail_meta.get("supports_filters", False):
                     continue
                 if available_collections is not None and detail_meta["collection"] not in available_collections:
@@ -259,7 +236,7 @@ def expand_collection_keys(
             continue
         expanded.append(key)
 
-    return [key for key in expanded if key == "rules" or _is_active_rule_collection_key(key, available_collections)]
+    return [key for key in expanded if _is_active_rule_collection_key(key, available_collections)]
 
 # 같은 소주제(section)에서 올라오는 청크 상한. AARK는 항목 하나가 곧 post_id라
 # MAX_CHUNKS_PER_POST 가 사실상 동작하지 않아 별도 상한이 필요하다.
@@ -556,9 +533,7 @@ def check_qdrant_health() -> bool:
             COLLECTIONS["qna"],
             COLLECTIONS["kb"],
         }
-        has_formula_rules = COLLECTIONS["rules"] in available
-        has_rules_2026 = _candidate_rules_collections(available)
-        return required.issubset(available) and (has_formula_rules or has_rules_2026)
+        return required.issubset(available) and _candidate_rules_collections(available)
     except Exception:
         logger.exception("Qdrant health check failed")
         return False
@@ -609,8 +584,8 @@ def get_collection_freshness(force: bool = False) -> dict[str, Any]:
 
     existing = _get_available_collections()
     collections = []
-    for key, meta in COLLECTION_REGISTRY.items():
-        name = meta["collection"]
+    for key, name in COLLECTIONS.items():
+        meta = COLLECTION_REGISTRY[key]
         # 규정은 대회·문서별 컬렉션이 많고 일부는 일부러 비어 있다. 있는 것만 싣고,
         # 늘 있어야 하는 Q&A·AARK 는 없을 때도 싣는다.
         if name not in existing and key not in ("qna", "kb"):
@@ -1038,9 +1013,6 @@ def _search_collection(
             category = payload.get("category") or ""
             source = f"[{category}] {payload['title']}" if category else payload["title"]
             url = payload.get("url", "")
-        elif "chapter" in payload:
-            source = f"제{payload.get('chapter_num', '')}장 {payload.get('chapter', '')} > {payload.get('section', '')}"
-            url = ""
         else:
             source = ""
             url = ""
@@ -2089,7 +2061,7 @@ def _candidate_source_group(source: dict) -> str:
         return "qna"
     if collection == "kb" or source_type == "aark":
         return "aark"
-    if collection == "rules" or collection.startswith("rules-") or source_type == "rules":
+    if collection.startswith("rules-") or source_type == "rules":
         return "rules"
     return "other"
 

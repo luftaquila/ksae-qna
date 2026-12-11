@@ -109,8 +109,8 @@ python bench/answer_eval.py --n 20 --since 2022-01-01 --out bench/output/eval.js
 `mcp_server.py`와 `src/chat.py`의 `search()`에서 동일 패턴:
 - BGE-M3 encode → `qdrant.query_points()` → payload에서 source/content 추출
 - payload 스키마는 **`src/payloads.py`에 TypedDict로 선언**돼 있다. 산문 설명이 아니라 그쪽이 계약이다
-- payload 구조로 컬렉션 타입 구분: `source_type == "aark"` → 지식베이스, `title` 있으면 Q&A, `chapter` 있으면 규정집.
-  **판정 순서 주의** — 지식베이스 payload도 `chapter`를 갖고 있으므로 `source_type`을 먼저 본다
+- payload 구조로 컬렉션 타입 구분: `source_type == "aark"` → 지식베이스, `source_type == "rules"` → 규정,
+  `title` 있으면 Q&A. **판정 순서 주의** — Q&A payload에는 `source_type`이 없으므로 `source_type`을 먼저 본다
 - `src/chat.py`는 dense 에 `MatchText` 전문 검색 arm 을 붙여 RRF 로 합친다(`_lexical_match_texts`).
   `MatchText`는 **모든 단어가 들어 있는 점만** 맞는다. 질문 전체를 넣는 arm 은 짧은 키워드
   질문(실사용 질문의 7%)에서만 결과가 있고 문장 질문에서는 0건이다. 그래서 부품 번호
@@ -157,15 +157,14 @@ python bench/answer_eval.py --n 20 --since 2022-01-01 --out bench/output/eval.js
 
 | 키 | 컬렉션 | 라벨 | 권위 | 필터 |
 |---|---|---|---|---|
-| `rules` | `ksae-formula-rules` | 규정 | 공식 | — |
+| `rules` | 없음 (규정 컬렉션으로 펼침) | 규정 | 공식 | `competition`·`document_type` |
 | `qna` | `ksae-qna` | Q&A | 공식 해석 | `category` |
 | `kb` | `ksae-aark-kb` | AARK | 경험담 | — |
 
-`rules`(`ksae-formula-rules`)는 연도 없는 예전 Formula 차량기술규정이다.
-`ksae-rules-formula-vehicle-technical-2026-v2`가 있으면 **검색에서 뺀다**
-(`_legacy_rules_superseded`) — 같이 찾으면 옛 조항과 2026 조항이 한 답에 섞였다(실사용 80턴 중
-20턴). `bench/legacy_rules_coverage.py`로 확인한 결과 예전 청크 161개 중 98.8%가 2026 컬렉션에
-코사인 0.8 이상인 짝이 있고 100%가 0.7 이상이다. 가장 약한 짝도 같은 조항을 다르게 자른 것이었다.
+`rules`는 자기 컬렉션이 없는 칩 키다. 고르면 `src/rules_registry.py`가 `RULES_COLLECTION_YEAR`로 만든
+대회 × 문서 유형별 규정 컬렉션 중 **Qdrant에 실제로 있는 것**으로 펼친다(`expand_collection_keys`).
+연도 없는 예전 Formula 차량기술규정 `ksae-formula-rules`는 2026 컬렉션과 같은 조항이 한 답에 섞여서
+검색에서 빼 두었다가 2026-12-11 Qdrant에서 지웠다.
 
 지식베이스는 `url`이 없다(익명 채팅이라 링크할 원문이 없음). 대신 `dates`·`confidence`를
 검색 결과에 실어 보내 UI가 발언일과 신뢰도 배지로 표시한다.
@@ -335,8 +334,6 @@ Incremental 모드는 기존 posts.json과 비교하여 신규만 처리.
 ## Caveats
 
 - `data/`, `.env`는 .gitignore
-- **`ksae-formula-rules` 적재 코드가 레포에 없다.** 규정집 161점은 재현 불가 상태이므로
-  갱신·복구가 필요하면 `src/kb_chunker.py`와 같은 규격으로 파이프라인을 먼저 복원할 것
 - `requirements.txt`에 버전이 고정돼 있지 않다. `src/chunker.py`가 `transformers`를 직접
   import하는데 선언은 sentence-transformers 경유 전이 의존이다
 - Python은 3.12~3.13을 쓸 것. 3.14는 torch 휠이 없다

@@ -3,11 +3,9 @@
 Qdrant cannot add a sparse vector to an existing collection
 (``update_collection`` rejects it with "Not existing vector name"), so enabling
 BGE-M3 lexical weights requires a new collection. Recreating the live ones in
-place would be unrecoverable — ``ksae-formula-rules`` has no ingestion pipeline
-at all — so this builds copies:
+place would take them out of service, so this builds copies:
 
     ksae-qna            -> ksae-qna-v2
-    ksae-formula-rules  -> ksae-formula-rules-v2
     ksae-aark-kb        -> ksae-aark-kb-v2
 
 The dense vectors are **copied verbatim** from the source collection rather

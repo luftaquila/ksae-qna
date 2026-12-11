@@ -13,34 +13,6 @@ python bench/realquery_bench.py            # 실사용 질의 40개, 결과 차�
 
 `realquery_bench.py`는 운영 DB에서 뽑은 질의를 `/tmp/realq.json`에서 읽는다.
 
-규정 임베딩(2026) A/B 비교는 아래 스크립트를 사용합니다.
-
-```sh
-QDRANT_API_KEY=... \
-python bench/rules_reembed_bench.py \
-  --baseline-collection ksae-formula-rules \
-  --candidate-collection ksae-formula-rules-reembed \
-  --chunks data/processed/rules_chunks.json \
-  --samples-per-task 60 \
-  --limit 10 \
-  --output bench/output/rules-reembed-bench.json
-```
-
-2026년 전체 규정 문서(차량기술규정 외 경기진행/심사/안전규정 포함)로 이동한 `rules-2026` 파이프라인은
-`data/processed/rules-2026/rules-2026-all-chunks.json` 기준으로 비교할 때도 동일 스크립트를 사용합니다.
-
-```sh
-python bench/rules_reembed_bench.py \
-  --chunks data/processed/rules-2026/rules-2026-all-chunks.json \
-  --baseline-collection ksae-formula-rules \
-  --candidate-collection <new-rule-collection> \
-  --qdrant-url https://vectordb.luftaquila.io:443 \
-  --api-key "$QDRANT_API_KEY" \
-  --samples-per-task 60 \
-  --limit 10 \
-  --output bench/output/rules-2026-reembed-bench.json
-```
-
 ## 측정 결과 요약 (2026-08-07, ksae-aark-kb 4,153점)
 
 정답이 있는 합성 과제에서는 sparse가 어휘 검색에 강했지만,
@@ -76,15 +48,6 @@ QDRANT_API_KEY=... python bench/lexical_arm_bench.py --per-collection 80
 
 공개 HTTPS 경유라 지연(`p50_ms`)은 참고만 한다. Q&A 는 뒷조각이 있으면 첫 조각을 한 번 더
 조회하므로 왕복이 하나 늘어난다(클러스터 안에서는 수 ms).
-
-## 예전 규정 컬렉션 대체 확인
-
-```sh
-QDRANT_API_KEY=... python bench/legacy_rules_coverage.py
-```
-
-`ksae-formula-rules`(161점)의 각 청크와 가장 가까운 `ksae-rules-formula-vehicle-technical-2026-v2`
-청크의 코사인: p10 0.856, p50 0.941. 0.8 이상 98.8%, 0.7 이상 100%.
 
 ## 답변 품질 평가
 

@@ -47,7 +47,7 @@ def search(collection: str, query: str, limit: int = 5) -> list[dict]:
         if "title" in payload:
             source = f"[{payload.get('category', '')}] {payload['title']}"
             url = payload.get("url", "")
-        # ksae-formula-rules: content, chapter, chapter_num, section, section_num, ...
+        # ksae-rules-*, ksae-aark-kb: content, chapter, chapter_num, section, ...
         elif "chapter" in payload:
             source = f"제{payload.get('chapter_num', '')}장 {payload.get('chapter', '')} > {payload.get('section', '')}"
             url = ""
