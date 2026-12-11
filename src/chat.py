@@ -402,6 +402,88 @@ def check_qdrant_health() -> bool:
         return False
 
 
+_FRESHNESS_TTL = 600  # seconds
+_FRESHNESS_MAX_PAGES = 50
+_freshness_cache: tuple[float, dict[str, Any]] | None = None
+_POST_DATE_RE = re.compile(r"(\d{4})[-./](\d{1,2})[-./](\d{1,2})")
+
+
+def _latest_qna_date(collection: str) -> str | None:
+    """Newest Q&A post date. The collection has no range index on ``date``,
+    so this scrolls the payload field alone instead of using ``order_by``."""
+    latest: str | None = None
+    offset = None
+    for _ in range(_FRESHNESS_MAX_PAGES):
+        points, offset = _qdrant.scroll(
+            collection_name=collection,
+            limit=1000,
+            offset=offset,
+            with_payload=["date"],
+            with_vectors=False,
+        )
+        for point in points:
+            match = _POST_DATE_RE.search(str((point.payload or {}).get("date") or ""))
+            if not match:
+                continue
+            day = f"{match.group(1)}-{int(match.group(2)):02d}-{int(match.group(3)):02d}"
+            if latest is None or day > latest:
+                latest = day
+        if offset is None:
+            break
+    return latest
+
+
+def get_collection_freshness(force: bool = False) -> dict[str, Any]:
+    """Point counts per search collection and the newest Q&A post date.
+
+    Cached for ten minutes: the Q&A scroll reads every point's date.
+    """
+    global _freshness_cache
+    now = time.monotonic()
+    if not force and _freshness_cache and now - _freshness_cache[0] < _FRESHNESS_TTL:
+        return _freshness_cache[1]
+    if _qdrant is None:
+        return {"available": False, "collections": [], "qna_latest_date": None, "checked_at": _utc_now()}
+
+    existing = _get_available_collections()
+    collections = []
+    for key, meta in COLLECTION_REGISTRY.items():
+        name = meta["collection"]
+        # 규정은 대회·문서별 컬렉션이 많고 일부는 일부러 비어 있다. 있는 것만 싣고,
+        # 늘 있어야 하는 Q&A·AARK 는 없을 때도 싣는다.
+        if name not in existing and key not in ("qna", "kb"):
+            continue
+        entry: dict[str, Any] = {"key": key, "label": meta["label"], "collection": name, "points": None}
+        if name not in existing:
+            entry["missing"] = True
+        else:
+            try:
+                entry["points"] = _qdrant.get_collection(name).points_count
+            except Exception:
+                logger.warning("qdrant_collection_info_failed")
+                entry["error"] = True
+        collections.append(entry)
+
+    qna_latest = None
+    qna_error = False
+    if COLLECTIONS["qna"] in existing:
+        try:
+            qna_latest = _latest_qna_date(COLLECTIONS["qna"])
+        except Exception:
+            logger.warning("qdrant_qna_date_scan_failed")
+            qna_error = True
+
+    result = {
+        "available": bool(existing),
+        "collections": collections,
+        "qna_latest_date": qna_latest,
+        "qna_latest_error": qna_error,
+        "checked_at": _utc_now(),
+    }
+    _freshness_cache = (now, result)
+    return result
+
+
 def _candidate_rules_collections(available_collections: set[str]) -> bool:
     for info in rules_collection_registry(year=RULES_COLLECTION_YEAR).values():
         if info.collection in available_collections:
