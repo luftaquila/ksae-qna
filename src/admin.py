@@ -266,9 +266,17 @@ _ORDER_SELECT = """
     SELECT p.*,
            (SELECT quantity FROM credit_lots WHERE order_id = p.order_id ORDER BY id LIMIT 1) AS lot_quantity,
            (SELECT remaining FROM credit_lots WHERE order_id = p.order_id ORDER BY id LIMIT 1) AS lot_remaining,
-           (SELECT expires_at FROM credit_lots WHERE order_id = p.order_id ORDER BY id LIMIT 1) AS lot_expires_at
+           (SELECT expires_at FROM credit_lots WHERE order_id = p.order_id ORDER BY id LIMIT 1) AS lot_expires_at,
+           (SELECT paid_credits FROM users WHERE id = p.user_id) AS user_paid_credits
       FROM payments p
 """
+
+
+def reclaimable_credits(order: dict) -> int:
+    """취소하면 회수될 장수. payments.reclaim_order 와 같은 계산이다."""
+    if order.get("status") != "paid" or order.get("user_id") is None:
+        return 0
+    return max(0, min(int(order.get("granted") or 0), int(order.get("user_paid_credits") or 0)))
 
 
 def _like(value: str) -> str:
@@ -323,12 +331,16 @@ def list_turn_log(
     limit: int = 100,
     offset: int = 0,
 ) -> dict:
-    """chat_turns 를 사용자·대화와 묶어 돌려준다. 날짜는 KST 기준 YYYY-MM-DD."""
+    """chat_turns 를 사용자·대화와 묶어 돌려준다. 날짜는 KST 기준 YYYY-MM-DD.
+
+    status 'problem' 은 오류·부분 오류·폴백, 'failed' 는 오류·부분 오류다.
+    """
     clauses: list[str] = []
     params: list = []
-    if status == "problem":
-        clauses.append(f"ct.status IN ({','.join('?' * len(TURN_PROBLEM_STATUSES))})")
-        params.extend(TURN_PROBLEM_STATUSES)
+    if status in ("problem", "failed"):
+        values = TURN_PROBLEM_STATUSES if status == "problem" else TURN_FAILED_STATUSES
+        clauses.append(f"ct.status IN ({','.join('?' * len(values))})")
+        params.extend(values)
     elif status:
         if status not in TURN_STATUSES:
             raise ValueError("status")

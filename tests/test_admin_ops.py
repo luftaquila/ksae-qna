@@ -222,6 +222,16 @@ def test_an_order_that_granted_nothing_is_refundable_and_others_are_not_paid(db)
     assert admin.refund_eligibility(admin.get_order_with_lot("GONE"), NOW)["code"] == "not_paid"
 
 
+def test_reclaimable_credits_follow_the_cancel_rule(db):
+    # 구매 10장 중 4장을 이미 썼으면 취소 때 회수되는 것은 남은 구매분 6장이다.
+    user_id = _add_user(credits=8, paid=6)
+    _add_order(user_id, "PART", 1000, approved_at=NOW, lot_remaining=6)
+    _add_order(None, "NOBODY", 1000, approved_at=NOW, granted=0)
+
+    assert admin.reclaimable_credits(admin.get_order_with_lot("PART")) == 6
+    assert admin.reclaimable_credits(admin.get_order_with_lot("NOBODY")) == 0
+
+
 def test_order_search_matches_email_or_order_number_and_filters_status(db):
     user_id = _add_user(credits=10, paid=10)
     _add_order(user_id, "ORDER-AAA", 1000, approved_at=NOW)
@@ -465,6 +475,7 @@ def test_turn_log_filters_and_joins_user_and_conversation(db):
     assert first["attempted_models"] == ["a", "b"]
 
     assert [t["id"] for t in admin.list_turn_log(status="problem", retrieval="degraded")["turns"]] == ["error"]
+    assert [t["id"] for t in admin.list_turn_log(status="failed")["turns"]] == ["error"]
     assert admin.list_turn_log(status="error")["turns"][0]["credit_refunded"] == 1
 
     today = NOW.astimezone(auth.KST).date().isoformat()

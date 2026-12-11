@@ -1223,7 +1223,13 @@ async def admin_session_messages(session_id: int, request: Request):
 async def admin_models_list(request: Request):
     if not is_admin(request):
         return JSONResponse(_ADMIN_REQUIRED, status_code=403)
-    return {"models": get_all_models_admin()}
+    # 대화 기록의 모델 이름과 메시지별 비용을 화면이 따로 들고 있지 않도록
+    # 라우팅에서 빠진 과거 키까지 이름과 단가를 함께 보낸다.
+    catalog = {
+        key: {"label": config["label"], "pricing": config["pricing"]}
+        for key, config in MODEL_CONFIG.items()
+    }
+    return {"models": get_all_models_admin(), "catalog": catalog, "primary": PRIMARY_MODEL_KEY}
 
 
 @app.get("/api/admin/turns")
@@ -1250,7 +1256,6 @@ async def admin_turns_list(
         )
     except ValueError:
         return JSONResponse({"error": "조회 조건이 올바르지 않습니다"}, status_code=400)
-    result["model_labels"] = {key: config["label"] for key, config in MODEL_CONFIG.items()}
     return result
 
 
@@ -1315,6 +1320,7 @@ def _admin_payment_detail(row: dict) -> dict:
         "lot_quantity": row.get("lot_quantity"),
         "lot_remaining": row.get("lot_remaining"),
         "lot_expires_at": row.get("lot_expires_at"),
+        "reclaimable": admin_ops.reclaimable_credits(row),
         "refund": admin_ops.refund_eligibility(row),
     }
 
