@@ -1,7 +1,9 @@
 """Answer-quality evaluation against the Q&A board's official answers.
 
-Each sampled Q&A post supplies a question (the text before ``[답변]``) and a
-gold answer (the official reply).  The question goes through the real
+Each sampled Q&A post supplies a question and a gold answer (the official
+reply).  The question stored in the collection is cut at 100 tokens, so the
+full question is fetched from the board's reply page, which repeats the
+original post (``--offline`` uses only posts whose question was not cut).  The question goes through the real
 pipeline — rewrite, search, rerank, generation — with the post itself removed
 from the candidates, so the bot cannot simply quote its own gold answer.  A
 judge model then compares the bot's answer with the official one:
@@ -38,6 +40,7 @@ import sys
 import time
 import warnings
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 warnings.filterwarnings("ignore")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -91,8 +94,14 @@ def split_post(content: str) -> tuple[str, str] | None:
     return question, gold
 
 
-def sample_posts(n: int, seed: int, since: str, until: str) -> list[dict]:
-    """Single-chunk answered posts, so question and gold answer are complete."""
+def candidate_posts(seed: int, since: str, until: str) -> list[dict]:
+    """Single-chunk answered posts in a seeded order.
+
+    Single-chunk keeps the gold answer complete.  The question stored in the
+    chunk is not: the chunker cuts it at 100 tokens and appends " ...", which
+    for 2022-2024 posts is usually the board's form instructions and nothing
+    of the actual question.  ``resolve_question`` gets the full one.
+    """
     collection = chat.COLLECTIONS["qna"]
     chunks: dict[object, list[dict]] = {}
     offset = None
@@ -101,7 +110,7 @@ def sample_posts(n: int, seed: int, since: str, until: str) -> list[dict]:
             collection_name=collection,
             limit=1024,
             offset=offset,
-            with_payload=["id", "date", "title", "category", "content", "chunk_index"],
+            with_payload=["id", "date", "title", "category", "content", "chunk_index", "url"],
             with_vectors=False,
         )
         for point in points:
@@ -127,13 +136,67 @@ def sample_posts(n: int, seed: int, since: str, until: str) -> list[dict]:
                 "date": date,
                 "category": payload.get("category") or "",
                 "title": payload.get("title") or "",
-                "question": split[0],
+                "url": payload.get("url") or "",
+                "stored_question": split[0],
                 "gold": split[1],
             }
         )
     posts.sort(key=lambda post: str(post["post_id"]))
     random.Random(seed).shuffle(posts)
-    return posts[:n]
+    return posts
+
+
+_ORIGINAL_SEPARATOR = re.compile(r"={10,}\s*원\s*글\s*={10,}")
+# 2022 년부터 게시판 글쓰기 양식에 들어 있는 안내문.  작성자가 지우지 않고 올린 글이 많다.
+_FORM_GUIDE = re.compile(r"질문 글 작성 시 아래 내용 참고.*?본 안내 글은 삭제 후 아래 항목만 작성\s*바랍니다\.?", re.S)
+_SCHOOL_FIELD = re.compile(r"학교명\s*\(팀명\)\s*:.*?(?=\s\d+\s*\.\s|$)")
+
+
+def clean_question(title: str, body: str) -> str:
+    body = body.replace("\ufeff", "")
+    body = _FORM_GUIDE.sub(" ", body)
+    body = " ".join(body.split())
+    body = _SCHOOL_FIELD.sub("", body)
+    body = re.sub(r"^\s*1\s*\.\s*(?=\d+\s*\.)", "", body).strip()
+    return f"{title}\n{body}" if title else body
+
+
+def resolve_question(post: dict, offline: bool, cache: dict) -> str | None:
+    """The full question of a post, or None when it cannot be had.
+
+    The chunk's ``url`` is the board's reply page, which repeats the
+    original post after a "=== 원 글 ===" separator.  Offline, only posts
+    whose stored question was not cut are usable.
+    """
+    key = str(post["post_id"])
+    if key in cache:
+        return cache[key]
+    stored = post["stored_question"]
+    if offline:
+        if stored.rstrip().endswith("..."):
+            return None
+        title, _, body = stored.partition("\n")
+        return clean_question(title.strip(), body)
+
+    from src import crawler  # network only when needed
+
+    query = parse_qs(urlparse(post["url"]).query)
+    number = (query.get("number") or [""])[0]
+    if not number.isdigit():
+        return None
+    try:
+        detail = crawler.crawl_detail_page(int(number))
+    except Exception as exc:  # noqa: BLE001 - one unreachable post must not stop the run
+        print(f"  post {key}: fetch failed ({str(exc)[:80]})", flush=True)
+        return None
+    finally:
+        time.sleep(crawler.DEFAULT_DELAY)
+    parts = _ORIGINAL_SEPARATOR.split(detail.get("body") or "", maxsplit=1)
+    if len(parts) != 2 or len(parts[1].strip()) < 10:
+        return None
+    question = clean_question(post["title"], parts[1])
+    cache[key] = question
+    return question
 
 
 async def answer(post: dict) -> dict:
@@ -230,16 +293,40 @@ def summarize(rows: list[dict]) -> dict:
         "score_counts": {score: scored.count(score) for score in (0, 1, 2)},
         "answer_errors": sum(1 for row in rows if row["errors"] and not row["answer"]),
         "truncated": sum(1 for row in rows if row.get("finish_reason") not in (None, "STOP")),
-        "reranked": sum(1 for row in rows if row.get("reranked")),
+        "reranked": sum(1 for row in rows if row.get("reranked") is True),
+        "rerank_failed": sum(1 for row in rows if row.get("reranked") is False),
+        "rerank_skipped": sum(1 for row in rows if row.get("reranked") is None),
         "fallbacks": sum(row["fallbacks"] for row in rows),
         "first_token_p50_s": round(statistics.median(first_tokens), 1) if first_tokens else None,
         "leaked_source_post": sum(1 for row in rows if row["leaked_source_post"]),
     }
 
 
+def pick_posts(args: argparse.Namespace) -> list[dict]:
+    cache_path = Path(args.question_cache) if args.question_cache else None
+    cache = json.loads(cache_path.read_text()) if cache_path and cache_path.exists() else {}
+    posts, skipped = [], 0
+    for post in candidate_posts(args.seed, args.since, args.until):
+        if len(posts) >= args.n:
+            break
+        question = resolve_question(post, args.offline, cache)
+        if not question:
+            skipped += 1
+            continue
+        posts.append({**post, "question": question})
+    if cache_path:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(json.dumps(cache, ensure_ascii=False, indent=2) + "\n")
+    print(
+        f"sampled {len(posts)} posts ({args.since} .. {args.until}, seed {args.seed}), "
+        f"skipped {skipped} without a full question",
+        flush=True,
+    )
+    return posts
+
+
 async def run(args: argparse.Namespace) -> None:
-    posts = sample_posts(args.n, args.seed, args.since, args.until)
-    print(f"sampled {len(posts)} posts ({args.since} .. {args.until}, seed {args.seed})", flush=True)
+    posts = pick_posts(args)
     out = Path(args.out) if args.out else None
     if out:
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -281,6 +368,12 @@ def main() -> None:
     parser.add_argument("--no-rerank", action="store_true", help="keep the vector order")
     parser.add_argument("--rerank-min-score", type=float, default=None)
     parser.add_argument("--rerank-min-keep", type=int, default=None)
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="do not fetch questions from the board; use only posts whose stored question is complete",
+    )
+    parser.add_argument("--question-cache", default="", help="JSON file that keeps fetched questions between runs")
     parser.add_argument("--out", default="")
     args = parser.parse_args()
 
