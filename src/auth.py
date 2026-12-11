@@ -379,6 +379,9 @@ _SITE_DEFAULTS: dict[str, str] = {
     "biz_address": "대전광역시 유성구 계룡로46번길 61, 204호",
     "biz_tel": "010-9479-3691",
     "biz_email": "mail@luftaquila.io",
+    # 호스팅서비스를 제공하는 자의 상호 (법 제10조제1항제6호, 시행령 제11조의4).
+    # 서버는 Oracle Cloud 춘천 리전이고, 한국 고객의 클라우드 계약 상대방이 한국오라클 유한회사다.
+    "biz_hosting": "한국오라클 유한회사",
 }
 
 

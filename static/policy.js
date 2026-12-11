@@ -9,7 +9,14 @@ const FIELDS = {
   biz_address: "biz-address",
   biz_tel: "biz-tel",
   biz_email: "biz-email",
+  biz_hosting: "biz-hosting",
 };
+
+// 공정거래위원회 사업자정보 공개페이지 (전자상거래법 시행규칙 제7조제2항). 10자리가 아니면 null.
+function ftcBusinessUrl(regNo) {
+  const digits = String(regNo || "").replace(/\D/g, "");
+  return digits.length === 10 ? `https://www.ftc.go.kr/bizCommPop.do?wrkr_no=${digits}` : null;
+}
 
 function setText(id, value) {
   const el = document.getElementById(id);
@@ -30,6 +37,13 @@ async function loadPolicy() {
   Object.entries(FIELDS).forEach(([key, id]) => {
     setText(id, business[key] || "미등록");
   });
+
+  const ftc = document.getElementById("biz-ftc");
+  const ftcUrl = ftcBusinessUrl(business.biz_reg_no);
+  if (ftc && ftcUrl) {
+    ftc.href = ftcUrl;
+    ftc.hidden = false;
+  }
 
   const email = business.biz_email;
   const contact = document.getElementById("refund-contact");

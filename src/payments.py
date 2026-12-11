@@ -76,6 +76,7 @@ BUSINESS_SETTING_KEYS = (
     "biz_address",
     "biz_tel",
     "biz_email",
+    "biz_hosting",
 )
 
 

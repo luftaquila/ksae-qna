@@ -1041,3 +1041,14 @@ def test_settling_twice_still_grants_once_after_expiry(tmp_path, monkeypatch):
 
     assert _credits(user_id) == 10
     assert len(auth.get_transactions(user_id)) == 1
+
+
+def test_business_info_carries_the_hosting_provider(tmp_path, monkeypatch):
+    # 호스팅 제공자 상호도 표시사항이다 (전자상거래법 제10조제1항제6호). 설정이 없으면 기본값이 나간다.
+    _init(tmp_path, monkeypatch)
+    info = payments.business_info()
+    assert set(info) == set(payments.BUSINESS_SETTING_KEYS)
+    assert info["biz_hosting"] == auth._SITE_DEFAULTS["biz_hosting"]
+
+    auth.set_site_setting("biz_hosting", "다른 호스팅")
+    assert payments.business_info()["biz_hosting"] == "다른 호스팅"

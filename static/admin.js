@@ -804,6 +804,7 @@ const BUSINESS_FIELDS = [
   { key: "biz_address", id: "setting-biz-address" },
   { key: "biz_tel", id: "setting-biz-tel" },
   { key: "biz_email", id: "setting-biz-email" },
+  { key: "biz_hosting", id: "setting-biz-hosting" },
 ];
 
 const PAYMENT_STATUS_LABEL = {

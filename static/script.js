@@ -160,9 +160,11 @@ function toggleTokenPopover() {
         <button class="token-purchase-btn" disabled>구매</button>
       </div>
       <div class="token-purchase-summary" aria-live="polite">결제 정보를 불러오는 중...</div>
+      <div class="token-seller"></div>
     </div>
   `;
   wrapper.appendChild(tokenPopover);
+  renderSellerLine(tokenPopover.querySelector(".token-seller"), { withEmail: true });
 
   // 구매분은 월 지급 대상이 아니라 기본 제공량과 나눠 보여준다.
   const paid = Number(currentUser?.paid_credits || 0);
@@ -246,6 +248,78 @@ async function loadTransactions() {
   } catch {
     historyEl.innerHTML = `<div class="token-history-empty">불러오기 실패</div>`;
   }
+}
+
+// ---------------------------------------------------------------------------
+// 판매자 정보 (전자상거래법 제10조·제13조)
+// ---------------------------------------------------------------------------
+// 첫 화면(시행규칙 제7조제1항)과 구매 창(법 제13조제1항)에 한 줄로 싣는다. 이용약관은 링크로
+// 대신한다. 좁은 화면에서는 대표자 성명과 사업자등록번호를 눌러야 보이게 접는다(시행규칙
+// 제7조제3항). 나머지 항목과 공정위 사업자정보 공개페이지 연결(제7조제2항)은 접지 않는다.
+// 값은 관리자 설정에서 오므로 /api/policy 에서 읽고, 화면에는 textContent 로만 넣는다.
+let businessInfo = null;
+
+async function loadBusiness() {
+  if (businessInfo) return businessInfo;
+  try {
+    const res = await fetch("/api/policy");
+    const data = await res.json();
+    businessInfo = data.business || null;
+  } catch {
+    businessInfo = null;
+  }
+  return businessInfo;
+}
+
+function ftcBusinessUrl(regNo) {
+  const digits = String(regNo || "").replace(/\D/g, "");
+  return digits.length === 10 ? `https://www.ftc.go.kr/bizCommPop.do?wrkr_no=${digits}` : null;
+}
+
+async function renderSellerLine(host, { withEmail }) {
+  const business = await loadBusiness();
+  if (!host.isConnected || !business) return;
+  const or = (value) => value || "미등록";
+  host.textContent = "";
+  host.classList.add("seller-line");
+
+  const item = (text, folded) => {
+    const span = document.createElement("span");
+    span.textContent = text;
+    if (folded) span.classList.add("seller-folded");
+    host.appendChild(span);
+  };
+  item(or(business.biz_name));
+  item(`대표 ${or(business.biz_owner)}`, true);
+  item(`사업자등록번호 ${or(business.biz_reg_no)}`, true);
+
+  const unfold = document.createElement("button");
+  unfold.type = "button";
+  unfold.className = "seller-unfold";
+  unfold.textContent = "대표·사업자등록번호";
+  unfold.setAttribute("aria-expanded", "false");
+  unfold.addEventListener("click", (e) => {
+    // 구매 창 안에서 눌러도 창이 닫히지 않게 한다.
+    e.stopPropagation();
+    host.classList.add("open");
+    unfold.remove();
+  });
+  host.appendChild(unfold);
+
+  const ftcUrl = ftcBusinessUrl(business.biz_reg_no);
+  if (ftcUrl) {
+    const link = document.createElement("a");
+    link.href = ftcUrl;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.textContent = "사업자정보 확인";
+    host.appendChild(link);
+  }
+  item(`통신판매업 ${or(business.biz_mail_order_no)}`);
+  item(or(business.biz_address));
+  item(or(business.biz_tel));
+  if (withEmail) item(or(business.biz_email));
+  item(`호스팅 ${or(business.biz_hosting)}`);
 }
 
 async function loadPaymentConfig() {
@@ -849,10 +923,13 @@ function showWelcome() {
       </div>
       <div class="welcome-warn">LLM은 실수하거나 잘못된 정보를 제공할 수 있으며, AI 답변은 차량검차 시 근거자료로 사용할 수 없습니다.</div>
       <div class="welcome-contact">문의: <a href="mailto:mail@luftaquila.io">mail@luftaquila.io</a> · <a href="/policy">이용약관 · 환불규정</a></div>
+      <div class="welcome-seller"></div>
       ${loginHtml}
     </div>
   `;
   renderWelcomePricing();
+  // 이메일은 바로 위 문의 줄에 있다.
+  renderSellerLine(chat.querySelector(".welcome-seller"), { withEmail: false });
 }
 
 // ---------------------------------------------------------------------------

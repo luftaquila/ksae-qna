@@ -94,6 +94,18 @@ export const adminOverview = {
   ],
 };
 
+// 판매자 정보. 화면 배치를 실제와 같게 보려고 길이만 실제 값과 비슷하게 맞춘 가짜 값이다.
+const sellerInfo = {
+  biz_name: "테스트코딩상회입니다",
+  biz_owner: "홍길동",
+  biz_reg_no: "123-45-67890",
+  biz_mail_order_no: "제2026-서울강남-0001호",
+  biz_address: "서울특별시 강남구 테헤란로12번길 34, 567호",
+  biz_tel: "010-1234-5678",
+  biz_email: "help@example.com",
+  biz_hosting: "한국오라클 유한회사",
+};
+
 export async function installChatMocks(page) {
   await page.route("**/api/**", async (route) => {
     const request = route.request();
@@ -102,6 +114,7 @@ export async function installChatMocks(page) {
     if (path === "/api/me") return route.fulfill({ json: { user: { id: 1, name: "김피트", email: "pit@example.com", picture: null, credits: 18, is_admin: true }, low_credit_threshold: 5, unlimited_credits: false } });
     if (path === "/api/account/stats") return route.fulfill({ json: { stats: { conversation_count: 12, question_count: 37, credits_used: 35, credits_refunded: 2, input_tokens: 123456, output_tokens: 23456, thinking_tokens: 7890 } } });
     if (path === "/api/collections") return route.fulfill({ json: { collections } });
+    if (path === "/api/policy") return route.fulfill({ json: { business: sellerInfo, payment: null } });
     if (path === "/api/sessions") return route.fulfill({ json: { sessions: [{ id: 10, title: "Formula 지상고 기준" }] } });
     if (path === "/api/transactions") return route.fulfill({ json: { transactions: [
       { amount: -1, type: "usage", memo: "질문 (Gemini Pro (Latest))", created_at: "2026-08-14T03:00:00" },

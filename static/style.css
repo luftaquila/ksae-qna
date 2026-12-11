@@ -1019,6 +1019,34 @@ header {
 
 .welcome-contact a { color: var(--color-primary); text-decoration: none; }
 
+/* 판매자 정보 한 줄 (script.js renderSellerLine). 좁은 화면에서는 대표자·사업자등록번호를 접는다. */
+.seller-line {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 1px 8px;
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+.seller-line a,
+.seller-unfold {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.seller-unfold {
+  display: none;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  cursor: pointer;
+}
+/* .welcome 은 가장 긴 줄에 맞춰 폭이 정해진다. 판매자 줄은 그 폭을 늘리지 않고 따라만 간다. */
+.welcome-seller { margin-top: 4px; width: 0; min-width: 100%; }
+.token-seller.seller-line { justify-content: flex-start; margin-top: 8px; font-size: 11px; }
+
 .welcome-login {
   margin-top: 22px;
 }
@@ -1106,6 +1134,11 @@ header {
 }
 
 @media (max-width: 700px) {
+  .seller-line:not(.open) .seller-folded { display: none; }
+  .seller-line:not(.open) .seller-unfold { display: inline; }
+}
+
+@media (max-width: 700px) {
   header { flex-basis: 56px; padding: 0 12px; }
   .header-top { gap: 4px; }
   .header-leading,
@@ -1143,6 +1176,8 @@ header {
   .welcome-chip-list li { line-height: 1.3; }
   .welcome-warn { margin-top: 8px; font-size: 12.5px; line-height: 1.4; }
   .welcome-contact { margin-top: 4px; font-size: 12px; line-height: 1.4; }
+  .welcome-seller { margin-top: 2px; }
+  .welcome-seller.seller-line { gap: 0 6px; font-size: 10.5px; line-height: 1.35; }
   .welcome-login { margin-top: 6px; }
   .welcome-login p { margin-bottom: 5px; font-size: 12px; }
   .welcome-login .login-btn { min-height: 32px; padding: 5px 11px; }
