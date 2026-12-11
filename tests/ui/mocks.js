@@ -11,13 +11,21 @@ export const users = [
     email: "pit@example.com",
     picture: null,
     credits: 18,
-    created_at: "2026-07-01T03:00:00",
-    last_active_at: null,
-    total_input_tokens: 12400,
-    total_output_tokens: 3820,
-    total_thinking_tokens: 2100,
+    paid_credits: 10,
+    free_credits: 8,
+    created_at: "2026-07-01 03:00:00",
+    last_active_at: "2026-08-07 02:10:00",
+    questions: 7,
+    errors: 1,
+    input_tokens: 12400,
+    output_tokens: 3820,
+    thinking_tokens: 2100,
+    cost_usd: 0.063,
+    paid_krw: 3000,
+    orders: 1,
+    next_expiry: "2026-11-04 05:01:00",
     model_usage: [
-      { model: "gemini-3-pro", input_tokens: 12400, output_tokens: 3820, thinking_tokens: 2100, message_count: 7 },
+      { model: "gemini-3.7-flash", input_tokens: 12400, output_tokens: 3820, thinking_tokens: 2100, message_count: 7 },
     ],
   },
   {
@@ -26,40 +34,65 @@ export const users = [
     email: "formula@example.com",
     picture: null,
     credits: 3,
-    created_at: "2026-07-12T03:00:00",
-    last_active_at: null,
-    total_input_tokens: 2800,
-    total_output_tokens: 910,
-    total_thinking_tokens: 420,
+    paid_credits: 0,
+    free_credits: 3,
+    created_at: "2026-07-12 03:00:00",
+    last_active_at: "2026-08-02 09:00:00",
+    questions: 3,
+    errors: 0,
+    input_tokens: 2800,
+    output_tokens: 910,
+    thinking_tokens: 420,
+    cost_usd: 0.014,
+    paid_krw: 0,
+    orders: 0,
+    next_expiry: null,
     model_usage: [
-      { model: "gemini-3-flash", input_tokens: 2800, output_tokens: 910, thinking_tokens: 420, message_count: 3 },
+      { model: "gemini-3.6-flash", input_tokens: 2800, output_tokens: 910, thinking_tokens: 420, message_count: 3 },
     ],
   },
 ];
 
+export const userDetail = {
+  user: { id: 1, name: "김피트", email: "pit@example.com", credits: 18, paid_credits: 10, free_credits: 8 },
+  lots: [
+    { order_id: "PB20260806A1B2C3D4", quantity: 30, remaining: 10, expires_at: "2026-11-04 05:01:00", created_at: "2026-08-06 05:01:00" },
+  ],
+  grants: [
+    { id: 5, amount: 3, reason: "장애 보상", bulk_id: null, revoked_amount: 0, revoked_at: null, created_at: "2026-08-05 03:00:00" },
+    { id: 4, amount: 5, reason: "베타 참여", bulk_id: "b1", revoked_amount: 2, revoked_at: "2026-08-04 03:00:00", created_at: "2026-08-01 03:00:00" },
+  ],
+  transactions: [
+    { amount: 3, type: "admin_grant", memo: "관리자 지급 · 장애 보상", created_at: "2026-08-05 03:00:00" },
+    { amount: -1, type: "usage", memo: "질문", created_at: "2026-08-04 03:00:00" },
+    { amount: 30, type: "purchase", memo: "이용권 구매 (30장)", created_at: "2026-08-06 05:01:00" },
+  ],
+  payments: [],
+};
+
+export const modelCatalog = {
+  "gemini-3.7-flash": { label: "Gemini 3.7 Flash", pricing: { input: 1.5, output: 7.5, thinking: 7.5 } },
+  "gemini-3.6-flash": { label: "Gemini 3.6 Flash", pricing: { input: 1.5, output: 7.5, thinking: 7.5 } },
+  "gemini-3.5-flash": { label: "Gemini 3.5 Flash", pricing: { input: 1.5, output: 7.5, thinking: 7.5 } },
+  "gemini-3-pro": { label: "Gemini Pro (Latest, 사용 안 함)", pricing: { input: 2.5, output: 15, thinking: 15 } },
+};
+
+const chainModel = (id, role) => ({
+  id,
+  label: modelCatalog[id].label,
+  role,
+  provider: "gemini",
+  provider_available: true,
+  admin_enabled: true,
+  available: true,
+  healthy: null,
+  resolved_model: null,
+});
+
 export const adminModels = [
-  {
-    id: "gemini-3-flash",
-    label: "Gemini Flash (Latest)",
-    role: "primary",
-    provider: "gemini",
-    provider_available: true,
-    admin_enabled: true,
-    available: true,
-    healthy: null,
-    resolved_model: null,
-  },
-  {
-    id: "gemini-3-pro",
-    label: "Gemini Pro (Latest)",
-    role: "fallback",
-    provider: "gemini",
-    provider_available: true,
-    admin_enabled: true,
-    available: true,
-    healthy: null,
-    resolved_model: null,
-  },
+  chainModel("gemini-3.7-flash", "primary"),
+  chainModel("gemini-3.6-flash", "fallback"),
+  chainModel("gemini-3.5-flash", "fallback"),
 ];
 
 export const adminOverview = {
@@ -80,8 +113,8 @@ export const adminOverview = {
   },
   tokens: { input_tokens: 15200, output_tokens: 4730, thinking_tokens: 2520, total_tokens: 22450, estimated_cost_usd: 0.42 },
   models: [
-    { model: "gemini-3-flash", label: "Gemini Flash (Latest)", message_count: 176, input_tokens: 14200, output_tokens: 4400, thinking_tokens: 2300, estimated_cost_usd: 0.31 },
-    { model: "gemini-3-pro", label: "Gemini Pro (Latest)", message_count: 7, input_tokens: 1000, output_tokens: 330, thinking_tokens: 220, estimated_cost_usd: 0.11 },
+    { model: "gemini-3.7-flash", label: "Gemini 3.7 Flash", message_count: 176, input_tokens: 14200, output_tokens: 4400, thinking_tokens: 2300, estimated_cost_usd: 0.31 },
+    { model: "gemini-3.6-flash", label: "Gemini 3.6 Flash", message_count: 7, input_tokens: 1000, output_tokens: 330, thinking_tokens: 220, estimated_cost_usd: 0.11 },
   ],
   daily: [
     { date: "2026-08-01", questions: 8, active_users: 5 },
@@ -92,6 +125,176 @@ export const adminOverview = {
     { date: "2026-08-06", questions: 18, active_users: 10 },
     { date: "2026-08-07", questions: 14, active_users: 8 },
   ],
+};
+
+export const attentionItems = [
+  { key: "ungranted_orders", level: "error", count: 1, text: "결제 완료됐는데 이용권이 지급되지 않은 주문 1건", tab: "payments", filter: "ungranted" },
+  { key: "failed_turns", level: "warn", count: 3, text: "최근 24시간 답변 실패 3건", tab: "turns", filter: "failed" },
+  { key: "unlimited", level: "warn", text: "무제한 모드 켜짐: 이용권이 차감되지 않고 이용권 사용 내역도 남지 않습니다", tab: "settings" },
+];
+
+const revenueDays = Array.from({ length: 30 }, (_, index) => {
+  const day = new Date(Date.UTC(2026, 6, 9 + index)).toISOString().slice(0, 10);
+  return { date: day, paid_krw: 0, cancelled_krw: 0, cost_usd: index % 3 === 0 ? 0.031 : 0 };
+});
+revenueDays[28] = { ...revenueDays[28], paid_krw: 3000, cost_usd: 0.052 };
+revenueDays[10] = { ...revenueDays[10], paid_krw: 1000, cancelled_krw: 1000 };
+
+export const adminRevenue = {
+  period: "2026-08",
+  fee_rate: 3.5,
+  usd_krw_rate: null,
+  month: { paid_krw: 23000, paid_orders: 4, cancelled_krw: 3000, cancelled_orders: 1, fee_krw: 700, net_krw: 19300, cost_usd: 0.42 },
+  total: { paid_krw: 51000, paid_orders: 9, cancelled_krw: 3000, cancelled_orders: 1, fee_krw: 1680, net_krw: 46320, cost_usd: 1.87 },
+  daily: revenueDays,
+  credits: { outstanding_paid: 140, expiring_7d: 10, expiring_30d: 30, outstanding_free: 272 },
+};
+
+export const adminFreshness = {
+  search: {
+    available: true,
+    checked_at: "2026-08-07 03:00:00",
+    qna_latest_date: "2026-08-05",
+    qna_latest_error: false,
+    collections: [
+      { key: "rules-formula-vehicle-technical-2026", label: "규정 Formula - 차량기술규정 (2026)", collection: "ksae-rules-formula-vehicle-technical-2026-v2", points: 812 },
+      { key: "qna", label: "Q&A", collection: "ksae-qna", points: 4210 },
+      { key: "kb", label: "AARK", collection: "ksae-aark-kb", points: 1530 },
+    ],
+  },
+  crawl: null,
+};
+
+export const adminTurns = [
+  {
+    id: "t1",
+    session_id: 10,
+    user_id: 1,
+    user_name: "김피트",
+    user_email: "pit@example.com",
+    session_title: "Formula 지상고 기준",
+    status: "error",
+    retrieval_status: "ok",
+    error_provider: "gemini",
+    error_code: "rate_limit",
+    error_message: "429 RESOURCE_EXHAUSTED. Please retry in 47s.",
+    attempted_models: ["gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash"],
+    resolved_model: null,
+    retrieval_ms: 420,
+    first_token_ms: null,
+    total_ms: 3100,
+    credit_refunded: 1,
+    created_at: "2026-08-07 02:10:00",
+  },
+  {
+    id: "t2",
+    session_id: 10,
+    user_id: 1,
+    user_name: "김피트",
+    user_email: "pit@example.com",
+    session_title: "Formula 지상고 기준",
+    status: "success_fallback",
+    retrieval_status: "partial",
+    error_provider: "gemini",
+    error_code: "rate_limit",
+    error_message: "primary model failed; fallback used",
+    attempted_models: ["gemini-3.7-flash", "gemini-3.6-flash"],
+    resolved_model: "gemini-3.6-flash",
+    retrieval_ms: 380,
+    first_token_ms: 2100,
+    total_ms: 9800,
+    credit_refunded: 0,
+    created_at: "2026-08-06 11:45:00",
+  },
+];
+
+const payment = (fields) => ({
+  goods_name: "PitBot 이용권",
+  method: "card",
+  unit_price: 100,
+  user_id: 1,
+  user_email: "pit@example.com",
+  tid: null,
+  granted: null,
+  reclaimed: null,
+  cancel_reason: null,
+  cancelled_at: null,
+  approved_at: null,
+  fail_reason: null,
+  lot_quantity: null,
+  lot_remaining: null,
+  lot_expires_at: null,
+  reclaimable: 0,
+  refund: { eligible: false, code: "not_paid", deadline: null },
+  ...fields,
+});
+
+export const adminPayments = [
+  payment({
+    order_id: "PB20260806A1B2C3D4",
+    quantity: 30,
+    amount: 3000,
+    status: "paid",
+    created_at: "2026-08-06 05:00:00",
+    approved_at: "2026-08-06 05:01:00",
+    tid: "nicepay-tid-0001",
+    granted: 30,
+    lot_quantity: 30,
+    lot_remaining: 30,
+    lot_expires_at: "2026-11-04 05:01:00",
+    reclaimable: 30,
+    refund: { eligible: true, code: "eligible", deadline: "2026-08-13 05:01:00" },
+  }),
+  payment({
+    order_id: "PB20260720E5F6G7H8",
+    quantity: 20,
+    amount: 2000,
+    status: "paid",
+    created_at: "2026-07-20 05:00:00",
+    approved_at: "2026-07-20 05:01:00",
+    tid: "nicepay-tid-0002",
+    granted: 20,
+    lot_quantity: 20,
+    lot_remaining: 12,
+    lot_expires_at: "2026-10-18 05:01:00",
+    reclaimable: 10,
+    refund: { eligible: false, code: "window_passed", deadline: "2026-07-27 05:01:00" },
+  }),
+  payment({
+    order_id: "PB20260718I9J0K1L2",
+    quantity: 10,
+    amount: 1000,
+    status: "cancelled",
+    created_at: "2026-07-18 05:00:00",
+    approved_at: "2026-07-18 05:01:00",
+    cancelled_at: "2026-07-19 01:00:00",
+    cancel_reason: "관리자 취소",
+    tid: "nicepay-tid-0003",
+    granted: 10,
+    reclaimed: 10,
+  }),
+  payment({
+    order_id: "PB20260717M3N4O5P6",
+    quantity: 10,
+    amount: 1000,
+    status: "failed",
+    user_id: 2,
+    user_email: "formula@example.com",
+    created_at: "2026-07-17 05:00:00",
+    fail_reason: "카드 한도 초과",
+  }),
+];
+
+export const adminSettings = {
+  default_credits: "15",
+  monthly_refill_credits: "20",
+  low_credit_threshold: "5",
+  unlimited_credits: "false",
+  credit_unit_price: "100",
+  credit_max_quantity: "1000",
+  credit_validity_days: "90",
+  payment_fee_rate: "3.5",
+  usd_krw_rate: "",
 };
 
 // 판매자 정보. 화면 배치를 실제와 같게 보려고 길이만 실제 값과 비슷하게 맞춘 가짜 값이다.
@@ -140,35 +343,72 @@ export async function installChatMocks(page) {
   });
 }
 
-export async function installAdminMocks(page) {
+export async function installAdminMocks(page, options = {}) {
+  const settings = { ...adminSettings, ...sellerInfo, ...(options.settings || {}) };
+  const models = options.models || adminModels;
+  const fail = new Set(options.fail || []);
   await page.route("**/api/**", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
     const path = url.pathname;
+    const method = request.method();
+    if (fail.has(path)) return route.fulfill({ status: 500, json: { error: "테스트 장애" } });
     if (path === "/api/admin/check") return route.fulfill({ json: { admin: true, email: "admin@example.com" } });
     if (path === "/api/admin/overview") return route.fulfill({ json: { overview: { ...adminOverview, period: url.searchParams.get("period") || "30d" } } });
-    if (path === "/api/admin/users") return route.fulfill({ json: { users } });
-    if (path === "/api/admin/models") return route.fulfill({ json: { models: adminModels } });
-    if (path === "/api/admin/settings" && request.method() === "GET") return route.fulfill({ json: { settings: { default_credits: "15", monthly_refill_credits: "20", low_credit_threshold: "5", unlimited_credits: "false" } } });
-    if (path === "/api/admin/settings" && request.method() === "PATCH") {
+    if (path === "/api/admin/attention") return route.fulfill({ json: { items: options.attention || attentionItems } });
+    if (path === "/api/admin/revenue") return route.fulfill({ json: { revenue: adminRevenue } });
+    if (path === "/api/admin/freshness") return route.fulfill({ json: adminFreshness });
+    if (path === "/api/admin/users") return route.fulfill({ json: { users, period: url.searchParams.get("period") || "30d" } });
+    if (path === "/api/admin/users/1/detail") return route.fulfill({ json: userDetail });
+    if (/\/api\/admin\/users\/\d+\/detail$/.test(path)) return route.fulfill({ json: { ...userDetail, lots: [], grants: [], transactions: [] } });
+    if (/\/api\/admin\/users\/\d+\/grants$/.test(path) && method === "POST") return route.fulfill({ json: { ok: true, grant_id: 6, credits: 23, paid_credits: 10 } });
+    if (/\/api\/admin\/grants\/\d+\/revoke$/.test(path) && method === "POST") return route.fulfill({ json: { ok: true, user_id: 1, revoked: 3, granted: 3, credits: 15, paid_credits: 10 } });
+    if (path === "/api/admin/credits/grant-all" && method === "POST") return route.fulfill({ json: { ok: true, affected_users: 2, total_credits: 2 * request.postDataJSON().amount, bulk_id: "b2" } });
+    if (path === "/api/admin/models") return route.fulfill({ json: { models, catalog: modelCatalog, primary: "gemini-3.7-flash" } });
+    if (path === "/api/admin/settings" && method === "GET") return route.fulfill({ json: { settings } });
+    if (path === "/api/admin/settings" && method === "PATCH") {
       const body = request.postDataJSON();
-      return route.fulfill({ json: { ok: true, settings: {
-        default_credits: String(body.default_credits),
-        monthly_refill_credits: String(body.monthly_refill_credits),
-        low_credit_threshold: String(body.low_credit_threshold),
-        unlimited_credits: String(body.unlimited_credits),
-      } } });
+      const saved = [];
+      for (const [key, value] of Object.entries(body)) {
+        if (key === "business") {
+          Object.assign(settings, value);
+          saved.push(...Object.keys(value));
+        } else {
+          settings[key] = value === null ? "" : String(value);
+          saved.push(key);
+        }
+      }
+      return route.fulfill({ json: { ok: true, saved, settings } });
+    }
+    if (path === "/api/admin/turns") {
+      const status = url.searchParams.get("status");
+      const turns = adminTurns.filter((turn) => {
+        if (status === "failed") return ["error", "partial_error"].includes(turn.status);
+        if (status && status !== "problem") return turn.status === status;
+        return true;
+      });
+      return route.fulfill({ json: { turns, total: turns.length } });
+    }
+    if (/^\/api\/admin\/payments\/[^/]+$/.test(path) && method === "GET") {
+      const order = adminPayments.find((p) => p.order_id === decodeURIComponent(path.split("/").pop()));
+      return order ? route.fulfill({ json: { payment: order } }) : route.fulfill({ status: 404, json: { error: "주문을 찾을 수 없습니다" } });
+    }
+    if (path === "/api/admin/payments") {
+      const q = (url.searchParams.get("q") || "").toLowerCase();
+      const status = url.searchParams.get("status") || "";
+      const list = adminPayments.filter((p) => {
+        if (q && !p.order_id.toLowerCase().includes(q) && !p.user_email.toLowerCase().includes(q)) return false;
+        if (status === "ungranted") return p.status === "paid" && !p.granted;
+        return !status || p.status === status;
+      });
+      return route.fulfill({ json: { payments: list } });
     }
     if (path === "/api/admin/sessions") return route.fulfill({ json: { sessions: [{ id: 10, title: "Formula 지상고 기준", user_name: "김피트", updated_at: "2026-08-01T03:00:00", deleted_at: null }] } });
     if (path === "/api/admin/users/1/sessions") return route.fulfill({ json: { sessions: [{ id: 10, title: "Formula 지상고 기준", user_name: "김피트", updated_at: "2026-08-01T03:00:00", deleted_at: null }] } });
     if (/\/api\/admin\/users\/\d+\/sessions/.test(path)) return route.fulfill({ json: { sessions: [] } });
-    if (/\/api\/admin\/sessions\/\d+\/messages/.test(path)) return route.fulfill({ json: { messages: [{ id: 1, role: "user", content: "지상고 기준은?", created_at: "2026-08-01T03:00:00" }, { id: 2, role: "assistant", content: "측정 조건을 먼저 확인해야 합니다.", created_at: "2026-08-01T03:01:00", model: "gemini-3-pro", input_tokens: 100, output_tokens: 30, thinking_tokens: 12, sources: "[]" }] } });
-    if (/\/api\/admin\/users\/\d+\/transactions/.test(path)) return route.fulfill({ json: { transactions: [] } });
-    if (/\/api\/admin\/users\/\d+\/token-usage/.test(path)) return route.fulfill({ json: { usage: users[0].model_usage } });
-    if (/\/api\/admin\/users\/\d+\/credits/.test(path) && request.method() === "PATCH") return route.fulfill({ json: { credits: 20 } });
-    if (/\/api\/admin\/models\//.test(path) && request.method() === "PATCH") return route.fulfill({ json: { ok: true } });
-    if (path === "/api/admin/credits/monthly-refill" && request.method() === "POST") return route.fulfill({ json: { ok: true, target_credits: 24, affected_users: 1, total_credits: 21 } });
-    if (path === "/api/admin/credits/bulk" && request.method() === "POST") return route.fulfill({ json: { ok: true, affected: 2 } });
+    if (/\/api\/admin\/sessions\/\d+\/messages/.test(path)) return route.fulfill({ json: { messages: [{ id: 1, role: "user", content: "지상고 기준은?", created_at: "2026-08-01T03:00:00" }, { id: 2, role: "assistant", content: "측정 조건을 먼저 확인해야 합니다.", created_at: "2026-08-01T03:01:00", model: "gemini-3.6-flash", input_tokens: 100, output_tokens: 30, thinking_tokens: 12, sources: "[]" }] } });
+    if (/\/api\/admin\/models\//.test(path) && method === "PATCH") return route.fulfill({ json: { ok: true } });
+    if (path === "/api/admin/credits/monthly-refill" && method === "POST") return route.fulfill({ json: { ok: true, target_credits: 24, affected_users: 1, total_credits: 21 } });
     return route.fulfill({ status: 404, json: { error: `Unhandled mock: ${path}` } });
   });
 }

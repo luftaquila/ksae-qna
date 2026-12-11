@@ -37,22 +37,28 @@
     </div>
 
     <div class="admin-tabs" role="tablist" aria-label="관리 메뉴">
-      <button class="admin-tab active" type="button" role="tab" aria-selected="true" data-tab="users">사용자</button>
-      <button class="admin-tab" type="button" role="tab" aria-selected="false" data-tab="conversations">대화 기록</button>
-      <button class="admin-tab" type="button" role="tab" aria-selected="false" data-tab="models">모델</button>
-      <button class="admin-tab" type="button" role="tab" aria-selected="false" data-tab="payments">결제</button>
-      <button class="admin-tab" type="button" role="tab" aria-selected="false" data-tab="settings">설정</button>
+      <button class="admin-tab active" type="button" role="tab" aria-selected="true" aria-controls="tab-overview" data-tab="overview">운영 현황</button>
+      <button class="admin-tab" type="button" role="tab" aria-selected="false" aria-controls="tab-users" data-tab="users">사용자</button>
+      <button class="admin-tab" type="button" role="tab" aria-selected="false" aria-controls="tab-conversations" data-tab="conversations">대화 기록</button>
+      <button class="admin-tab" type="button" role="tab" aria-selected="false" aria-controls="tab-turns" data-tab="turns">오류·폴백</button>
+      <button class="admin-tab" type="button" role="tab" aria-selected="false" aria-controls="tab-payments" data-tab="payments">결제</button>
+      <button class="admin-tab" type="button" role="tab" aria-selected="false" aria-controls="tab-models" data-tab="models">모델</button>
+      <button class="admin-tab" type="button" role="tab" aria-selected="false" aria-controls="tab-settings" data-tab="settings">설정</button>
     </div>
 
     <main id="admin-content" class="admin-content">
-      <!-- Users Tab -->
-      <div id="tab-users" class="tab-panel active">
-        <section class="overview-shell" aria-labelledby="overview-title">
+      <!-- Overview Tab -->
+      <div id="tab-overview" class="tab-panel active" role="tabpanel" aria-label="운영 현황">
+        <section class="admin-section" aria-labelledby="attention-title">
+          <h2 id="attention-title" class="section-title">확인할 것</h2>
+          <ul id="attention-list" class="attention-list" aria-live="polite">
+            <li class="attention-loading">불러오는 중입니다.</li>
+          </ul>
+        </section>
+
+        <section class="admin-section" aria-labelledby="overview-title">
           <div class="overview-header">
-            <div>
-              <h2 id="overview-title">운영 현황</h2>
-              <p>사용자 활동, 답변 안정성, 이용권과 API 비용을 함께 봅니다.</p>
-            </div>
+            <h2 id="overview-title" class="section-title">운영 현황</h2>
             <div class="overview-period" role="group" aria-label="통계 조회 기간">
               <button type="button" data-period="7d" aria-pressed="false">7일</button>
               <button type="button" data-period="30d" aria-pressed="true">30일</button>
@@ -63,142 +69,68 @@
             <p class="overview-loading">운영 통계를 불러오는 중입니다.</p>
           </div>
         </section>
-        <div class="admin-search">
+
+        <section class="admin-section" aria-labelledby="revenue-title">
+          <h2 id="revenue-title" class="section-title">매출과 비용</h2>
+          <div id="revenue-summary" aria-live="polite">
+            <p class="overview-loading">불러오는 중입니다.</p>
+          </div>
+        </section>
+
+        <section class="admin-section" aria-labelledby="freshness-title">
+          <div class="overview-header">
+            <h2 id="freshness-title" class="section-title">검색 데이터</h2>
+            <button type="button" class="secondary-btn" id="freshness-refresh">다시 확인</button>
+          </div>
+          <div id="freshness-summary" aria-live="polite">
+            <p class="overview-loading">불러오는 중입니다.</p>
+          </div>
+        </section>
+      </div>
+
+      <!-- Users Tab -->
+      <div id="tab-users" class="tab-panel" role="tabpanel" aria-label="사용자">
+        <div class="admin-toolbar">
           <label class="visually-hidden" for="user-search">사용자 검색</label>
           <input type="search" id="user-search" placeholder="이름 또는 이메일 검색" autocomplete="off">
+          <label class="visually-hidden" for="user-filter">사용자 필터</label>
+          <select id="user-filter">
+            <option value="">전체 사용자</option>
+            <option value="low">잔액 부족</option>
+            <option value="buyers">구매자</option>
+            <option value="errors">기간 중 오류</option>
+          </select>
+          <div class="overview-period" role="group" aria-label="사용량 기간">
+            <button type="button" data-user-period="7d" aria-pressed="false">7일</button>
+            <button type="button" data-user-period="30d" aria-pressed="true">30일</button>
+            <button type="button" data-user-period="all" aria-pressed="false">전체</button>
+          </div>
         </div>
         <table class="users-table">
           <thead>
             <tr>
               <th class="sortable" data-sort="name">사용자 <span class="sort-icon"></span></th>
-              <th class="sortable" data-sort="credits">이용권 <span class="sort-icon"></span></th>
-              <th class="sortable" data-sort="tokens">API 토큰 <span class="sort-icon"></span></th>
+              <th class="sortable" data-sort="credits">잔액 <span class="sort-icon"></span></th>
+              <th class="sortable" data-sort="questions"><span class="period-label" data-template="질문 ({period})">질문 (30일)</span> <span class="sort-icon"></span></th>
+              <th class="sortable" data-sort="cost"><span class="period-label" data-template="비용 ({period})">비용 (30일)</span> <span class="sort-icon"></span></th>
+              <th class="sortable" data-sort="paid">누적 결제 <span class="sort-icon"></span></th>
               <th class="sortable" data-sort="last_active">최근 사용 <span class="sort-icon"></span></th>
               <th class="sortable" data-sort="created">가입일 <span class="sort-icon"></span></th>
             </tr>
           </thead>
-          <tbody id="users-tbody"></tbody>
+          <tbody id="users-tbody">
+            <tr><td colspan="7" class="table-message">불러오는 중입니다.</td></tr>
+          </tbody>
         </table>
-      </div>
-
-      <!-- Models Tab -->
-      <div id="tab-models" class="tab-panel">
-        <p class="models-description">Gemini Flash를 먼저 호출하고 실패할 때 Gemini Pro로 자동 전환합니다. 어떤 모델로 응답해도 이용권은 1장만 사용합니다.</p>
-        <div id="models-grid" class="models-grid"></div>
-      </div>
-
-      <!-- Payments Tab -->
-      <div id="tab-payments" class="tab-panel">
-        <p class="settings-description">
-          결제 취소는 나이스페이 전액 취소를 요청하고, 성공했을 때만 지급된 이용권을 회수합니다.
-          이미 사용한 이용권은 잔액이 있는 만큼만 회수됩니다.
-        </p>
-        <table class="users-table">
-          <thead>
-            <tr>
-              <th>구매자</th>
-              <th>상품</th>
-              <th>금액</th>
-              <th>상태</th>
-              <th>일시</th>
-              <th>주문번호</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody id="payments-tbody"></tbody>
-        </table>
-      </div>
-
-      <!-- Settings Tab -->
-      <div id="tab-settings" class="tab-panel">
-        <p class="settings-description">사이트 전역 설정을 관리합니다.</p>
-        <div class="settings-form">
-          <div class="settings-row">
-            <label class="settings-label">무제한 이용권 모드</label>
-            <div class="settings-toggle-row">
-              <label class="toggle-switch">
-                <input type="checkbox" id="setting-unlimited-credits">
-                <span class="toggle-slider"></span>
-              </label>
-              <span class="toggle-label" id="unlimited-label">비활성</span>
-            </div>
-            <p class="settings-hint">활성화하면 모든 사용자의 이용권이 무제한이 됩니다 (사용해도 줄지 않음)</p>
-          </div>
-          <div class="settings-row">
-            <label class="settings-label" for="setting-default-credits">신규 가입 기본 제공 이용권</label>
-            <div class="settings-input-group">
-              <input type="number" id="setting-default-credits" min="0" max="10000" value="15">
-            </div>
-            <p class="settings-hint">새로 가입하는 사용자에게 자동으로 지급되는 이용권 수</p>
-          </div>
-          <div class="settings-row">
-            <label class="settings-label" for="setting-monthly-refill-credits">매월 기본 제공량</label>
-            <div class="settings-input-group">
-              <input type="number" id="setting-monthly-refill-credits" min="0" max="10000" value="20">
-              <button class="monthly-refill-btn" id="monthly-refill-btn">지금 지급</button>
-            </div>
-            <p class="settings-hint">매월 1일, 이용권이 이 값보다 적은 사용자는 이 값까지 자동 지급됩니다</p>
-          </div>
-          <div class="settings-row">
-            <label class="settings-label" for="setting-low-credit-threshold">이용권 부족 경고 기준</label>
-            <div class="settings-input-group">
-              <input type="number" id="setting-low-credit-threshold" min="0" max="10000" value="5">
-            </div>
-            <p class="settings-hint">이용권이 이 값 이하일 때 이용권 칩이 빨간색으로 표시됩니다</p>
-          </div>
-          <div class="settings-row">
-            <label class="settings-label settings-section-title" for="setting-credit-unit-price">이용권 판매 단가</label>
-            <div class="settings-input-group">
-              <input type="number" id="setting-credit-unit-price" min="1" max="1000000" value="100">
-            </div>
-            <p class="settings-hint" id="unit-price-hint">이용권 1장의 판매 가격(원)</p>
-          </div>
-          <div class="settings-row">
-            <label class="settings-label" for="setting-credit-max-quantity">1회 최대 구매 수량</label>
-            <div class="settings-input-group">
-              <input type="number" id="setting-credit-max-quantity" min="1" max="100000" value="1000">
-            </div>
-            <p class="settings-hint">한 번의 결제로 살 수 있는 이용권 수 상한</p>
-          </div>
-          <div class="settings-row">
-            <label class="settings-label" for="setting-credit-validity-days">이용권 유효기간</label>
-            <div class="settings-input-group">
-              <input type="number" id="setting-credit-validity-days" min="1" max="90" value="90">
-              <span class="settings-unit">일</span>
-            </div>
-            <p class="settings-hint">구매일로부터 사용 가능한 기간. 결제 심사 기준상 90일을 넘길 수 없습니다.</p>
-          </div>
-          <div class="settings-row">
-            <label class="settings-label settings-section-title">판매자 정보 (전자상거래 고지)</label>
-            <div class="settings-business">
-              <input type="text" id="setting-biz-name" placeholder="상호" maxlength="200">
-              <input type="text" id="setting-biz-owner" placeholder="대표자" maxlength="200">
-              <input type="text" id="setting-biz-reg-no" placeholder="사업자등록번호" maxlength="200">
-              <input type="text" id="setting-biz-mail-order-no" placeholder="통신판매업신고번호" maxlength="200">
-              <input type="text" id="setting-biz-address" placeholder="사업장 주소" maxlength="200">
-              <input type="text" id="setting-biz-tel" placeholder="연락처" maxlength="200">
-              <input type="email" id="setting-biz-email" placeholder="이메일" maxlength="200">
-              <input type="text" id="setting-biz-hosting" placeholder="호스팅 제공자" maxlength="200">
-            </div>
-            <p class="settings-hint">/policy 페이지와 첫 화면·구매 창의 판매자 정보에 그대로 표시됩니다. 비워두면 "미등록"으로 나옵니다</p>
-          </div>
-          <div class="settings-row">
-            <label class="settings-label settings-section-title">전체 사용자 이용권 일괄 변경</label>
-            <div class="settings-input-group">
-              <input type="number" id="bulk-credit-value" min="0" max="10000" value="15" placeholder="이용권">
-              <button class="bulk-credit-btn" id="bulk-credit-btn">일괄 적용</button>
-            </div>
-            <p class="settings-hint">모든 사용자의 이용권을 입력한 값으로 일괄 변경합니다</p>
-          </div>
-        </div>
       </div>
 
       <!-- Conversations Tab -->
-      <div id="tab-conversations" class="tab-panel">
+      <div id="tab-conversations" class="tab-panel" role="tabpanel" aria-label="대화 기록">
         <div class="conversations-layout">
           <div class="conv-sidebar">
             <div class="conv-sidebar-header">
               <div class="conv-user-filter">
+                <label class="visually-hidden" for="conv-user-select">사용자 선택</label>
                 <select id="conv-user-select">
                   <option value="">전체 사용자</option>
                 </select>
@@ -210,6 +142,212 @@
             <div class="conv-empty">대화를 선택하세요</div>
           </div>
         </div>
+      </div>
+
+      <!-- Turns Tab -->
+      <div id="tab-turns" class="tab-panel" role="tabpanel" aria-label="오류·폴백">
+        <div class="admin-toolbar">
+          <label class="visually-hidden" for="turn-status">상태</label>
+          <select id="turn-status">
+            <option value="problem">오류·부분 오류·폴백</option>
+            <option value="failed">오류·부분 오류</option>
+            <option value="error">오류</option>
+            <option value="partial_error">부분 오류</option>
+            <option value="success_fallback">폴백</option>
+            <option value="pending">처리 중</option>
+          </select>
+          <label class="visually-hidden" for="turn-retrieval">검색 상태</label>
+          <select id="turn-retrieval">
+            <option value="">검색 상태 전체</option>
+            <option value="degraded">검색 저하</option>
+            <option value="partial">검색 일부 실패</option>
+            <option value="failed">검색 실패</option>
+          </select>
+          <label class="toolbar-date">시작 <input type="date" id="turn-date-from"></label>
+          <label class="toolbar-date">끝 <input type="date" id="turn-date-to"></label>
+        </div>
+        <p id="turn-summary" class="table-summary" aria-live="polite"></p>
+        <table class="data-table stack-table turns-table">
+          <thead>
+            <tr>
+              <th>시각</th>
+              <th>사용자</th>
+              <th>상태</th>
+              <th>오류</th>
+              <th>모델</th>
+              <th>소요 시간</th>
+              <th>이용권</th>
+              <th><span class="visually-hidden">대화</span></th>
+            </tr>
+          </thead>
+          <tbody id="turns-tbody"></tbody>
+        </table>
+        <button type="button" class="secondary-btn more-btn" id="turns-more" hidden>더 보기</button>
+      </div>
+
+      <!-- Payments Tab -->
+      <div id="tab-payments" class="tab-panel" role="tabpanel" aria-label="결제">
+        <div class="admin-toolbar">
+          <label class="visually-hidden" for="payment-search">결제 검색</label>
+          <input type="search" id="payment-search" placeholder="이메일 또는 주문번호" autocomplete="off">
+          <label class="visually-hidden" for="payment-status">결제 상태</label>
+          <select id="payment-status">
+            <option value="">전체 상태</option>
+            <option value="paid">완료</option>
+            <option value="cancelled">결제 취소</option>
+            <option value="failed">실패</option>
+            <option value="pending">진행 중</option>
+            <option value="expired">미완료</option>
+            <option value="ungranted">이용권 미지급</option>
+          </select>
+        </div>
+        <table class="data-table stack-table payments-table">
+          <thead>
+            <tr>
+              <th>구매자</th>
+              <th>금액</th>
+              <th>상태</th>
+              <th>일시</th>
+              <th>주문번호</th>
+              <th>환불 규정</th>
+              <th><span class="visually-hidden">작업</span></th>
+            </tr>
+          </thead>
+          <tbody id="payments-tbody"></tbody>
+        </table>
+      </div>
+
+      <!-- Models Tab -->
+      <div id="tab-models" class="tab-panel" role="tabpanel" aria-label="모델">
+        <p class="models-description" id="models-description"></p>
+        <div id="models-grid" class="models-grid"></div>
+      </div>
+
+      <!-- Settings Tab -->
+      <div id="tab-settings" class="tab-panel" role="tabpanel" aria-label="설정">
+        <div id="settings-load-error" class="load-error" role="alert" hidden>
+          <span>설정을 불러오지 못해 저장을 막았습니다.</span>
+          <button type="button" class="secondary-btn" id="settings-retry">다시 불러오기</button>
+        </div>
+        <fieldset class="settings-form" id="settings-fieldset" disabled>
+          <legend class="visually-hidden">사이트 설정</legend>
+          <div class="settings-row" data-setting="unlimited_credits">
+            <span class="settings-label" id="unlimited-title">무제한 이용권 모드</span>
+            <div class="settings-toggle-row">
+              <label class="toggle-switch">
+                <input type="checkbox" id="setting-unlimited-credits" aria-labelledby="unlimited-title">
+                <span class="toggle-slider"></span>
+              </label>
+              <span class="toggle-label" id="unlimited-label">꺼짐</span>
+              <span class="save-status" aria-live="polite"></span>
+            </div>
+            <p class="settings-hint">켜면 질문에 이용권이 차감되지 않고 이용권 사용 내역도 남지 않습니다</p>
+          </div>
+          <div class="settings-row" data-setting="default_credits">
+            <label class="settings-label" for="setting-default-credits">신규 가입 기본 제공 이용권</label>
+            <div class="settings-input-group">
+              <input type="number" id="setting-default-credits" min="0" max="10000" step="1" data-key="default_credits">
+              <span class="settings-unit">장</span>
+              <span class="save-status" aria-live="polite"></span>
+            </div>
+            <p class="settings-hint">새로 가입하는 사용자에게 자동으로 지급되는 이용권 수</p>
+          </div>
+          <div class="settings-row" data-setting="monthly_refill_credits">
+            <label class="settings-label" for="setting-monthly-refill-credits">매월 기본 제공량</label>
+            <div class="settings-input-group">
+              <input type="number" id="setting-monthly-refill-credits" min="0" max="10000" step="1" data-key="monthly_refill_credits">
+              <span class="settings-unit">장</span>
+              <button type="button" class="monthly-refill-btn" id="monthly-refill-btn">지금 지급</button>
+              <span class="save-status" aria-live="polite"></span>
+            </div>
+            <p class="settings-hint">매월 1일, 이용권이 이 값보다 적은 사용자는 이 값까지 자동 지급됩니다</p>
+          </div>
+          <div class="settings-row" data-setting="low_credit_threshold">
+            <label class="settings-label" for="setting-low-credit-threshold">이용권 부족 경고 기준</label>
+            <div class="settings-input-group">
+              <input type="number" id="setting-low-credit-threshold" min="0" max="10000" step="1" data-key="low_credit_threshold">
+              <span class="settings-unit">장</span>
+              <span class="save-status" aria-live="polite"></span>
+            </div>
+            <p class="settings-hint">잔액이 이 값 이하인 사용자는 빨간색으로 표시됩니다</p>
+          </div>
+
+          <h3 class="settings-section-title">판매</h3>
+          <div class="settings-row" data-setting="credit_unit_price">
+            <label class="settings-label" for="setting-credit-unit-price">이용권 판매 단가</label>
+            <div class="settings-input-group">
+              <input type="number" id="setting-credit-unit-price" min="1" max="1000000" step="1" data-key="credit_unit_price">
+              <span class="settings-unit">원</span>
+              <span class="save-status" aria-live="polite"></span>
+            </div>
+            <p class="settings-hint" id="unit-price-hint">이용권 1장의 판매 가격</p>
+          </div>
+          <div class="settings-row" data-setting="credit_max_quantity">
+            <label class="settings-label" for="setting-credit-max-quantity">1회 최대 구매 수량</label>
+            <div class="settings-input-group">
+              <input type="number" id="setting-credit-max-quantity" min="1" max="100000" step="1" data-key="credit_max_quantity">
+              <span class="settings-unit">장</span>
+              <span class="save-status" aria-live="polite"></span>
+            </div>
+          </div>
+          <div class="settings-row" data-setting="credit_validity_days">
+            <label class="settings-label" for="setting-credit-validity-days">이용권 유효기간</label>
+            <div class="settings-input-group">
+              <input type="number" id="setting-credit-validity-days" min="1" max="90" step="1" data-key="credit_validity_days">
+              <span class="settings-unit">일</span>
+              <span class="save-status" aria-live="polite"></span>
+            </div>
+            <p class="settings-hint">구매일로부터 사용 가능한 기간. 결제 심사 기준상 90일을 넘길 수 없습니다.</p>
+          </div>
+
+          <h3 class="settings-section-title">매출 계산</h3>
+          <div class="settings-row" data-setting="payment_fee_rate">
+            <label class="settings-label" for="setting-payment-fee-rate">결제 수수료율</label>
+            <div class="settings-input-group">
+              <input type="number" id="setting-payment-fee-rate" min="0" max="20" step="0.01" data-key="payment_fee_rate" data-kind="decimal">
+              <span class="settings-unit">%</span>
+              <span class="save-status" aria-live="polite"></span>
+            </div>
+          </div>
+          <div class="settings-row" data-setting="usd_krw_rate">
+            <label class="settings-label" for="setting-usd-krw-rate">원/달러 환율</label>
+            <div class="settings-input-group">
+              <input type="number" id="setting-usd-krw-rate" min="0.01" max="100000" step="0.01" placeholder="미설정" data-key="usd_krw_rate" data-kind="rate">
+              <span class="settings-unit">원</span>
+              <span class="save-status" aria-live="polite"></span>
+            </div>
+            <p class="settings-hint">비워두면 비용을 달러로 표시합니다</p>
+          </div>
+
+          <h3 class="settings-section-title">판매자 정보 (전자상거래 고지)</h3>
+          <div class="settings-row" data-setting="business">
+            <div class="settings-business">
+              <input type="text" id="setting-biz-name" placeholder="상호" aria-label="상호" maxlength="200" data-business="biz_name">
+              <input type="text" id="setting-biz-owner" placeholder="대표자" aria-label="대표자" maxlength="200" data-business="biz_owner">
+              <input type="text" id="setting-biz-reg-no" placeholder="사업자등록번호" aria-label="사업자등록번호" maxlength="200" data-business="biz_reg_no">
+              <input type="text" id="setting-biz-mail-order-no" placeholder="통신판매업신고번호" aria-label="통신판매업신고번호" maxlength="200" data-business="biz_mail_order_no">
+              <input type="text" id="setting-biz-address" placeholder="사업장 주소" aria-label="사업장 주소" maxlength="200" data-business="biz_address">
+              <input type="text" id="setting-biz-tel" placeholder="연락처" aria-label="연락처" maxlength="200" data-business="biz_tel">
+              <input type="email" id="setting-biz-email" placeholder="이메일" aria-label="이메일" maxlength="200" data-business="biz_email">
+              <input type="text" id="setting-biz-hosting" placeholder="호스팅 제공자" aria-label="호스팅 제공자" maxlength="200" data-business="biz_hosting">
+            </div>
+            <p class="settings-hint">/policy 페이지와 첫 화면·구매 창의 판매자 정보에 그대로 표시됩니다. 비워두면 "미등록"으로 나옵니다 <span class="save-status" aria-live="polite"></span></p>
+          </div>
+        </fieldset>
+
+        <section class="settings-form grant-all-form" aria-labelledby="grant-all-title">
+          <h3 class="settings-section-title" id="grant-all-title">전체 사용자 무료 이용권 지급</h3>
+          <div class="settings-input-group grant-inputs">
+            <label class="visually-hidden" for="grant-all-amount">지급 수량</label>
+            <input type="number" id="grant-all-amount" min="1" max="10000" step="1" placeholder="수량">
+            <span class="settings-unit">장</span>
+            <label class="visually-hidden" for="grant-all-reason">지급 사유</label>
+            <input type="text" id="grant-all-reason" maxlength="100" placeholder="사유 (사용자 이용 내역에 표시)">
+            <button type="button" class="bulk-credit-btn" id="grant-all-btn">지급</button>
+          </div>
+          <p class="settings-hint">탈퇴하지 않은 모든 사용자의 무료분에 더합니다. 사용자별로 회수할 수 있습니다.</p>
+          <p class="form-status" id="grant-all-status" aria-live="polite"></p>
+        </section>
       </div>
     </main>
   </div>
