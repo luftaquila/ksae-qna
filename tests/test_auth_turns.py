@@ -130,3 +130,65 @@ def test_an_unresolved_turn_records_no_model_but_keeps_the_attempt_chain(tmp_pat
         "gemini-3.6-flash",
         "gemini-3.5-flash",
     ]
+
+
+def _finish_turn(turn_id: str, assistant_id: int, status: str) -> None:
+    auth.complete_chat_turn(
+        turn_id,
+        assistant_message_id=assistant_id,
+        resolved_model=None,
+        resolved_model_id=None,
+        attempted_models=None,
+        rewritten_query=None,
+        competition=None,
+        source_ids="[]",
+        retrieval_status="ok",
+        status=status,
+        error_provider=None,
+        error_code=None,
+        error_message=None,
+        finish_reason=None,
+        input_tokens=0,
+        output_tokens=0,
+        thinking_tokens=0,
+        retrieval_ms=0,
+        rerank_ms=0,
+        first_token_ms=None,
+        generation_ms=0,
+        total_ms=0,
+    )
+
+
+# 오류 턴의 어시스턴트 메시지는 "Gemini 서버가 일시적으로 과부하 상태입니다…" 같은 안내라서
+# 기록에 남기면 다음 질문의 재작성과 답변에 이전 답변처럼 들어간다.
+def test_history_leaves_out_failed_turns(tmp_path, monkeypatch):
+    monkeypatch.setattr(auth, "DB_PATH", str(tmp_path / "auth.db"))
+    auth.init_db()
+    conn = auth._get_conn()
+    user_id = conn.execute(
+        "INSERT INTO users (google_id, email, name) VALUES ('g-1', 'test@example.com', 'tester')"
+    ).lastrowid
+    conn.commit()
+    conn.close()
+    session_id = auth.create_session(user_id, "test")["id"]
+
+    legacy = auth.add_message(session_id, "user", "기록 이전 질문")
+    for turn_id, question, answer, status in (
+        ("ok-1", "방화벽 재질", "알루미늄 가능", "success"),
+        ("bad-1", "바하는?", "Gemini 서버가 일시적으로 과부하 상태입니다.", "error"),
+        ("ok-2", "바하 방화벽", "바하도 같습니다", "success"),
+    ):
+        user_message = auth.add_message(session_id, "user", question, turn_id=turn_id)
+        auth.create_chat_turn(turn_id, session_id, user_message["id"], question, "m", prompt_version="t")
+        assistant = auth.add_message(session_id, "assistant", answer, turn_id=turn_id)
+        _finish_turn(turn_id, assistant["id"], status)
+    pending = auth.add_message(session_id, "user", "진행 중 질문", turn_id="pending-1")
+    auth.create_chat_turn("pending-1", session_id, pending["id"], "진행 중 질문", "m", prompt_version="t")
+
+    history = auth.get_history_messages(session_id)
+
+    assert [m["content"] for m in history] == [
+        legacy["content"], "방화벽 재질", "알루미늄 가능", "바하 방화벽", "바하도 같습니다",
+    ]
+    assert len(auth.get_history_messages(session_id, limit=2)) == 2
+    assert auth.get_history_messages(session_id, limit=2)[-1]["content"] == "바하도 같습니다"

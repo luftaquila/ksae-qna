@@ -1290,8 +1290,9 @@ function renderModels() {
     const providerStatus = m.provider_available
       ? '<span class="model-provider-status connected">API 키 설정됨</span>'
       : '<span class="model-provider-status disconnected">API 키 없음</span>';
+    // 요청한 버전을 Google 이 다른 모델로 돌려 답하면 표시한다(예: 3.7-flash → 3.8-flash).
     const resolvedModel = m.resolved_model
-      ? `<span class="model-card-resolved">→ ${escapeHtml(m.resolved_model)}</span>`
+      ? `<span class="model-card-resolved${m.rerouted ? " rerouted" : ""}">→ ${escapeHtml(m.resolved_model)}${m.rerouted ? " (대체됨)" : ""}</span>`
       : "";
     const roleBadge = m.role === "primary"
       ? '<span class="model-default-badge">기본</span>'

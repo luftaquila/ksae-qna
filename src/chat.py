@@ -11,6 +11,7 @@ import re
 import unicodedata
 import time
 from collections.abc import AsyncIterator
+from contextlib import suppress
 from datetime import datetime, timezone
 from typing import Any
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -48,21 +49,50 @@ _anthropic: anthropic.AsyncAnthropic | None = None
 _model_enabled: dict[str, bool] = {}
 _model_health: dict[str, dict[str, Any]] = {}
 
-PROMPT_VERSION = "2026-08-quality-v3"
-# 폴백은 같은 Flash 계열에서 한 세대씩 내려간다.  이전에는 Pro 로 넘어갔는데 이 키의
-# Pro 는 무료 티어 한도가 0 이라(429 RESOURCE_EXHAUSTED, limit: 0) 한 번도 성공할 수
-# 없었다 — Flash 의 일시적인 분당 한도가 확정 실패로 바뀌어 이용권 환불만 쌓였다.
+PROMPT_VERSION = "2026-12-quality-v4"
+# 폴백은 Gemini 안에서만 한다.  Pro 는 이 키에서 무료 티어 한도가 0 이라(429
+# RESOURCE_EXHAUSTED, limit: 0) 체인에 넣지 않는다.
 #
-# 별칭(gemini-flash-latest)이 아니라 버전을 박는 것도 같은 이유다.  별칭은 Google 이
-# 옮기면 예고 없이 다른 세대로 갈아타므로, 올릴 때 의도적으로 올린다.
-MODEL_CHAIN = ("gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash")
+# 별칭(gemini-flash-latest)이 아니라 버전을 박는다.  다만 버전도 영구적이지 않다 —
+# Google 은 내린 버전을 후속 버전으로 돌린다(3.7-flash → 3.8-flash, 3.5-flash →
+# 3.6-flash, 2026-12 deprecations 페이지).  그래서 예전 체인 3.7 → 3.6 → 3.5 는
+# 실제로 3.8 → 3.6 → 3.6 이었고, Flash 가 과부하면 셋이 같이 503 을 냈다.
+# 마지막 자리는 같은 Flash 가 아니라 Flash-Lite 다.  답의 질은 낮아도 오류보다 낫다.
+# 요청한 버전과 응답의 model_version 이 다르면 관리자 모델 화면에 표시된다.
+MODEL_CHAIN = ("gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite")
 PRIMARY_MODEL_KEY = MODEL_CHAIN[0]
-UTILITY_MODEL_KEY = MODEL_CHAIN[0]
+# 질문 재작성·재순위 같은 짧은 보조 호출.  본 답변과 같은 Flash 가 막히면 Flash-Lite 로 넘긴다.
+UTILITY_MODEL_CHAIN = ("gemini-3.8-flash", "gemini-3.5-flash-lite")
+UTILITY_MODEL_KEY = UTILITY_MODEL_CHAIN[0]
 ROUTING_MODEL_KEYS = MODEL_CHAIN
 # 도달할 수 없는 Anthropic 분기만 아직 이 이름을 참조한다.  라우팅은 MODEL_CHAIN 이 한다.
 FALLBACK_MODEL_KEY = MODEL_CHAIN[1]
 CHAT_CREDIT_COST = 1
-MODEL_ROUTING_VERSION = "flash-generation-chain-v1"
+MODEL_ROUTING_VERSION = "flash-chain-v2"
+
+# Gemini 는 thinking 토큰을 max_output_tokens 에 함께 센다.  한도를 thinking 이 다 쓰면
+# 보이는 답은 몇 토큰에서 잘리고 finish_reason 이 MAX_TOKENS 가 된다.  예전 한도
+# (재작성 150, 재순위 700)에서는 두 호출이 거의 매번 이렇게 잘렸다.
+ANSWER_MAX_OUTPUT_TOKENS = 16384
+REWRITE_MAX_OUTPUT_TOKENS = 1024
+REWRITE_THINKING_LEVEL = "minimal"
+RERANK_MAX_OUTPUT_TOKENS = 4096
+RERANK_THINKING_LEVEL = "low"
+# 재순위 점수(0-10)가 이 값 미만이면 근거에서 뺀다.  다만 재순위 모델이 전부를 낮게
+# 매기면 근거가 0개가 되므로 상위 RERANK_MIN_KEEP 개는 남긴다.
+RERANK_MIN_SCORE = 3
+RERANK_MIN_KEEP = 3
+
+# 시간 상한.  SDK 는 timeout 기본값이 없고 retry_options 가 없으면 재시도도 하지 않아서,
+# 503 대신 응답이 멈추면 한 요청이 20분 넘게 붙잡혀 있었다.  asyncio 쪽 상한은 HTTP
+# 백엔드(httpx 는 바이트 사이 간격, aiohttp 는 전체 시간)에 상관없이 같은 의미를 갖는다.
+# 첫 토큰 상한 45초: 성공한 턴의 생성 첫 토큰은 p50 5.7초, p90 24초, p95 94초였다(2026-09~12).
+# p95 쪽은 응답이 멈췄다가 늦게 나온 턴이다.
+FIRST_TOKEN_TIMEOUT_S = 45
+CHUNK_IDLE_TIMEOUT_S = 60
+ANSWER_HTTP_TIMEOUT_MS = 180_000
+REWRITE_TIMEOUT_S = 10
+RERANK_TIMEOUT_S = 25
 
 EMBEDDING_MODEL = "BAAI/bge-m3"
 # 검색 소스 레지스트리 — 컬렉션을 추가할 때 고쳐야 하는 유일한 곳.
@@ -174,23 +204,40 @@ def get_public_collections() -> list[dict[str, Any]]:
     ]
 
 
+# 예전 `ksae-formula-rules` 는 Formula 차량기술규정 하나를 연도 표기 없이 담고 있다.
+# 같은 규정집의 2026 컬렉션이 있으면 둘이 함께 검색돼 같은 조항이 근거 슬롯을 두 번
+# 차지했다(2026-09~12 답변 80건 중 20건).  예전 컬렉션은 종목 필터·규정 가중치에서도
+# 빠져 있으므로, 후속 컬렉션이 있을 때는 검색하지 않는다.
+LEGACY_RULES_SUCCESSOR_KEY = f"rules-formula-vehicle-technical-{RULES_COLLECTION_YEAR}"
+
+
+def _legacy_rules_superseded(available_collections: set[str] | None) -> bool:
+    successor = COLLECTION_REGISTRY.get(LEGACY_RULES_SUCCESSOR_KEY)
+    return bool(successor and available_collections and successor["collection"] in available_collections)
+
+
 def expand_collection_keys(
     collections: list[str] | None,
     available_collections: set[str] | None = None,
 ) -> list[str]:
     """Expand the master rules chip into available rule collections."""
     expanded: list[str] = []
-    if not collections:
-        if available_collections is None:
-            available_collections = _get_available_collections()
-        return [key for key in COLLECTIONS if _is_active_rule_collection_key(key, available_collections)]
-
     if available_collections is None:
         available_collections = _get_available_collections()
+    legacy_superseded = _legacy_rules_superseded(available_collections)
+
+    if not collections:
+        return [
+            key
+            for key in COLLECTIONS
+            if _is_active_rule_collection_key(key, available_collections)
+            and not (key == "rules" and legacy_superseded)
+        ]
 
     for key in collections:
         if key == "rules":
-            expanded.append("rules")
+            if not legacy_superseded:
+                expanded.append("rules")
             for detail_key, detail_meta in COLLECTION_REGISTRY.items():
                 if detail_key == "rules":
                     continue
@@ -213,7 +260,6 @@ def expand_collection_keys(
 # 같은 소주제(section)에서 올라오는 청크 상한. AARK는 항목 하나가 곧 post_id라
 # MAX_CHUNKS_PER_POST 가 사실상 동작하지 않아 별도 상한이 필요하다.
 MAX_CHUNKS_PER_SECTION = 2
-_STREAM_DONE = object()
 
 # Search cache: key -> (timestamp, results, retrieval metadata)
 _search_cache: dict[str, tuple[float, list[dict], dict[str, Any]]] = {}
@@ -222,14 +268,17 @@ _CACHE_MAX = 100
 MAX_CHUNKS_PER_POST = 2
 
 MODEL_CONFIG = {
-    # 세 항목의 pricing 은 Flash 등급 추정치를 공유한다.  비용 표시용 추정이며
-    # 세대별 실단가를 확인하지 않은 값을 넣지는 않는다.
-    "gemini-3.7-flash": {
+    # pricing 은 비용 표시용이다.  AI Studio 가격표(2026-12-11 확인): 3.8·3.6 Flash 는
+    # 2026-12-31 까지 $0.75/$3.75, 2027-01-01 부터 $1.50/$7.50.  곧 적용될 값을 쓴다.
+    # 3.5 Flash-Lite 는 $0.30/$2.50.
+    "gemini-3.8-flash": {
         "provider": "gemini",
-        "model_id": "gemini-3.7-flash",
-        "label": "Gemini 3.7 Flash",
+        "model_id": "gemini-3.8-flash",
+        "label": "Gemini 3.8 Flash",
         "credits": 1,
         "thinking_level": "high",
+        # 2026-12-11 확인: thinking_level "minimal" 은 400 INVALID_ARGUMENT.
+        "lowest_thinking_level": "low",
         "pricing": {"input": 1.50, "output": 7.50, "thinking": 7.50},
     },
     "gemini-3.6-flash": {
@@ -240,10 +289,28 @@ MODEL_CONFIG = {
         "thinking_level": "high",
         "pricing": {"input": 1.50, "output": 7.50, "thinking": 7.50},
     },
+    "gemini-3.5-flash-lite": {
+        "provider": "gemini",
+        "model_id": "gemini-3.5-flash-lite",
+        "label": "Gemini 3.5 Flash-Lite",
+        "credits": 1,
+        "thinking_level": "high",
+        "pricing": {"input": 0.30, "output": 2.50, "thinking": 2.50},
+    },
+    # 아래 둘은 체인에서 빠졌지만 과거 메시지·턴이 이 키로 저장돼 있다.  Google 이 각각
+    # 3.8·3.6 으로 돌리고 있으므로 단가도 그쪽과 같다.
+    "gemini-3.7-flash": {
+        "provider": "gemini",
+        "model_id": "gemini-3.7-flash",
+        "label": "Gemini 3.7 Flash (사용 안 함)",
+        "credits": 1,
+        "thinking_level": "high",
+        "pricing": {"input": 1.50, "output": 7.50, "thinking": 7.50},
+    },
     "gemini-3.5-flash": {
         "provider": "gemini",
         "model_id": "gemini-3.5-flash",
-        "label": "Gemini 3.5 Flash",
+        "label": "Gemini 3.5 Flash (사용 안 함)",
         "credits": 1,
         "thinking_level": "high",
         "pricing": {"input": 1.50, "output": 7.50, "thinking": 7.50},
@@ -284,13 +351,14 @@ MODEL_CONFIG = {
     },
 }
 
-SYSTEM_PROMPT = """\
+SYSTEM_PROMPT = f"""\
 당신은 KSAE 대학생 자작자동차대회 전문 어시스턴트 PitBot입니다. 답변은 한국어로 작성합니다.
 
 # 근거 사용 원칙
 - 문서의 종류나 명목상 권위보다 **현재 질문에 직접 답하는 정도**를 우선하세요.
 - 검색 문서에 실제로 적힌 내용과 일반 공학 지식을 명확히 구분하세요. 문서에 없는 규정 번호, 수치, 허용 여부를 만들어내지 마세요.
 - Q&A 문서는 `[답변]`에 적힌 내용만 답변 근거로 사용하세요. 질문자의 질문이나 추측을 답변으로 취급하지 마세요.
+- Q&A 답변은 작성일 당시의 규정을 기준으로 합니다. 같은 사항을 다루는 {RULES_COLLECTION_YEAR} 규정 문서와 내용이 다르면 규정 문서를 따르고, Q&A가 몇 년도 답변인지와 무엇이 다른지 짚으세요.
 - AARK 신뢰도는 정보의 합의 수준입니다. `미해결`은 결론으로 단정하지 말고, `단일제보`는 한 사례임을 밝히세요.
 - 근거끼리 충돌하면 억지로 하나를 정답으로 고르지 말고 충돌 내용과 판단에 필요한 추가 조건을 짚으세요.
 - 검색 결과가 질문과 직접 관련되지 않으면 인용하지 마세요. 규정·검차의 허용 여부를 일반 지식만으로 단정하지 마세요.
@@ -324,7 +392,11 @@ def init_resources():
     api_key = os.environ.get("GOOGLE_API_KEY")
     if not api_key:
         raise RuntimeError("GOOGLE_API_KEY environment variable is required")
-    _gemini = genai.Client(api_key=api_key)
+    # 호출마다 더 짧은 상한을 다시 건다.  이 값은 그걸 빠뜨린 호출을 위한 바닥이다.
+    _gemini = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(timeout=ANSWER_HTTP_TIMEOUT_MS),
+    )
     print("Gemini client initialized.")
 
     anthropic_key = os.environ.get("ANTHROPIC_API_KEY")
@@ -368,12 +440,23 @@ def _set_model_health(
     resolved_model: str | None = None,
     error: str | None = None,
 ) -> None:
+    # 실패한 호출은 응답 모델을 모른다.  마지막으로 확인한 값을 남겨 두어야 관리자 화면의
+    # "다른 모델로 대체됨" 표시가 실패 한 번에 사라지지 않는다.
+    previous = _model_health.get(model_key, {})
     _model_health[model_key] = {
         "healthy": healthy,
-        "resolved_model": resolved_model,
+        "resolved_model": resolved_model or previous.get("resolved_model"),
         "error": error,
         "last_checked_at": _utc_now(),
     }
+
+
+def _is_rerouted(model_key: str, resolved_model: str | None) -> bool:
+    """True when Google answered a pinned version with a different model."""
+    cfg = MODEL_CONFIG.get(model_key)
+    if not cfg or not resolved_model:
+        return False
+    return not resolved_model.removeprefix("models/").startswith(cfg["model_id"])
 
 
 def _gemini_text(chunk: Any) -> str:
@@ -382,6 +465,77 @@ def _gemini_text(chunk: Any) -> str:
         return chunk.text or ""
     except (AttributeError, ValueError):
         return ""
+
+
+def _finish_reason_name(response: Any) -> str | None:
+    candidates = getattr(response, "candidates", None) or []
+    if not candidates:
+        return None
+    reason = getattr(candidates[0], "finish_reason", None)
+    if reason is None:
+        return None
+    return getattr(reason, "name", None) or str(reason)
+
+
+async def _generate_utility(
+    purpose: str,
+    prompt: str,
+    *,
+    max_output_tokens: int,
+    thinking_level: str,
+    timeout_s: float,
+    response_mime_type: str | None = None,
+) -> str | None:
+    """Run a short helper call down UTILITY_MODEL_CHAIN.
+
+    Returns the visible text of the first call that finished with STOP, or
+    None.  A truncated answer (MAX_TOKENS) is treated as a failure: its text
+    is a fragment, and a fragment used as a search query or parsed as JSON
+    silently degrades the answer.
+    """
+    for model_key in UTILITY_MODEL_CHAIN:
+        if not is_model_available(model_key):
+            continue
+        level = thinking_level
+        if level == "minimal":
+            level = MODEL_CONFIG[model_key].get("lowest_thinking_level", level)
+        config_kwargs: dict[str, Any] = {
+            "max_output_tokens": max_output_tokens,
+            "thinking_config": types.ThinkingConfig(thinking_level=level),
+            "http_options": types.HttpOptions(timeout=int(timeout_s * 1000)),
+        }
+        if response_mime_type:
+            config_kwargs["response_mime_type"] = response_mime_type
+        try:
+            response = await asyncio.wait_for(
+                _gemini.aio.models.generate_content(
+                    model=MODEL_CONFIG[model_key]["model_id"],
+                    contents=prompt,
+                    config=types.GenerateContentConfig(**config_kwargs),
+                ),
+                timeout_s,
+            )
+        except Exception as exc:
+            logger.warning(
+                "%s via %s failed: %s",
+                purpose,
+                model_key,
+                str(exc)[:200] or type(exc).__name__,
+            )
+            continue
+        finish_reason = _finish_reason_name(response)
+        text = _gemini_text(response).strip()
+        if finish_reason not in (None, "STOP") or not text:
+            logger.warning(
+                "%s via %s unusable: finish_reason=%s text_len=%s",
+                purpose,
+                model_key,
+                finish_reason,
+                len(text),
+            )
+            continue
+        return text
+    return None
 
 
 def check_qdrant_health() -> bool:
@@ -558,6 +712,7 @@ def get_all_models_admin() -> list[dict]:
             "available": provider_available and admin_enabled,
             "healthy": health.get("healthy"),
             "resolved_model": health.get("resolved_model"),
+            "rerouted": _is_rerouted(model_key, health.get("resolved_model")),
             "health_error": health.get("error"),
             "last_checked_at": health.get("last_checked_at"),
         })
@@ -588,6 +743,36 @@ def _search_sparse_collection(
     )
 
 
+_LEXICAL_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.\-/]*[A-Za-z0-9]|[A-Za-z0-9]")
+
+
+def _lexical_code_tokens(query_text: str | None) -> list[str]:
+    """Part-number-like tokens: letters and digits together (UL94, V-0, M8, J1772)."""
+    tokens: list[str] = []
+    for token in _LEXICAL_TOKEN_RE.findall(query_text or ""):
+        if re.search(r"[A-Za-z]", token) and re.search(r"\d", token) and token not in tokens:
+            tokens.append(token)
+    return tokens
+
+
+def _lexical_match_texts(query_text: str | None) -> list[str]:
+    """Texts for the full-text arms of the hybrid search.
+
+    ``MatchText`` matches only points that contain every word.  The whole query
+    therefore matches something only for short keyword queries (7% of real
+    queries, 2026-12); a sentence such as "UL94 V-0 전선도 만족해야 하나요"
+    matches nothing, so its part numbers never reached the lexical arm.  The
+    code tokens get an arm of their own.
+    """
+    if not query_text:
+        return []
+    texts = [query_text]
+    codes = " ".join(_lexical_code_tokens(query_text))
+    if codes and codes != query_text:
+        texts.append(codes)
+    return texts
+
+
 def _search_collection(
     vector: list[float],
     col_name: str,
@@ -603,19 +788,24 @@ def _search_collection(
         if sparse is not None:
             results = _search_sparse_collection(vector, col_name, limit, qf, sparse)
         elif query_text is not None:
-            # Hybrid search: dense + dense-with-text-filter, fused with RRF
-            text_conditions = [
-                models.FieldCondition(key="content", match=models.MatchText(text=query_text))
-            ]
-            if qf is not None:
-                text_conditions.extend(qf.must or [])
-            text_filter = models.Filter(must=text_conditions)
+            # Hybrid search: dense + dense restricted to full-text matches, fused with RRF
+            prefetch = [models.Prefetch(query=vector, limit=limit * 2, filter=qf)]
+            for match_text in _lexical_match_texts(query_text):
+                text_conditions = [
+                    models.FieldCondition(key="content", match=models.MatchText(text=match_text))
+                ]
+                if qf is not None:
+                    text_conditions.extend(qf.must or [])
+                prefetch.append(
+                    models.Prefetch(
+                        query=vector,
+                        limit=limit * 2,
+                        filter=models.Filter(must=text_conditions),
+                    )
+                )
             results = _qdrant.query_points(
                 collection_name=col_name,
-                prefetch=[
-                    models.Prefetch(query=vector, limit=limit * 2, filter=qf),
-                    models.Prefetch(query=vector, limit=limit * 2, filter=text_filter),
-                ],
+                prefetch=prefetch,
                 query=models.FusionQuery(fusion=models.Fusion.RRF),
                 limit=limit,
                 with_vectors=True,
@@ -669,6 +859,11 @@ def _search_collection(
             q_vec = np.asarray(vector, dtype=np.float32)
             q_norm = float(np.linalg.norm(q_vec))
 
+    # 질문에 든 부품 번호가 모두 들어 있는 문서는 코사인이 낮아도 남긴다.  문장 질문은
+    # 임베딩이 문장 전체의 뜻을 따라가서 "UL94 V-0 써도 되나요?" 와 UL94 를 다룬 글의
+    # 코사인이 0.5 아래로 나오는 일이 많다.  재순위 모델이 후보 전체를 다시 본다.
+    code_tokens = [token.lower() for token in _lexical_code_tokens(query_text)] if query_text else []
+
     hits = []
     for hit in results.points:
         hit_vec = hit.vector
@@ -681,14 +876,16 @@ def _search_collection(
         else:
             score = hit.score
 
+        payload = hit.payload or {}
+        content = payload.get("content", "") or payload.get("chunk_text", "")
+        content_lower = content.lower()
+        lexical_match = bool(code_tokens) and all(token in content_lower for token in code_tokens)
+
         # Skip min_score for raw RRF scores (different scale); apply for cosine/dense scores
         if is_hybrid and not use_cosine:
             pass
-        elif score < min_score:
+        elif score < min_score and not lexical_match:
             continue
-
-        payload = hit.payload or {}
-        content = payload.get("content", "") or payload.get("chunk_text", "")
 
         # A sizeable part of the archived Q&A collection contains only the
         # user's question.  Treating that text as an answer was a recurring
@@ -780,6 +977,12 @@ def _search_collection(
             hit_item["document_type_label"] = payload["document_type_label"]
         if payload.get("category"):
             hit_item["category"] = payload["category"]
+        # Q&A 답변은 작성 당시 규정 기준이다.  게시판은 2025-02-23 이후 글이 없어서
+        # 연도를 모르면 지난 규정의 해석을 현재 규정처럼 인용하게 된다.
+        if lexical_match:
+            hit_item["lexical_match"] = True
+        if hit_item["collection"] == "qna" and payload.get("date"):
+            hit_item["date"] = str(payload["date"])
         hits.append(hit_item)
 
     hits.sort(key=lambda x: x["score"], reverse=True)
@@ -806,14 +1009,11 @@ def search_with_metadata(
     requested_confidence = confidence or []
     del min_per_collection
     available_collections = _get_available_collections()
-    if not collections:
-        valid_keys = [key for key in COLLECTIONS if _is_active_rule_collection_key(key, available_collections)]
-    else:
-        valid_keys = [
-            key
-            for key in expand_collection_keys(collections, available_collections)
-            if key in COLLECTIONS
-        ]
+    valid_keys = [
+        key
+        for key in expand_collection_keys(collections, available_collections)
+        if key in COLLECTIONS
+    ]
     collection_names = [COLLECTIONS[key] for key in valid_keys]
 
     search_query = _normalize_rule_query(query)
@@ -913,7 +1113,7 @@ def search_with_metadata(
         aark_penalty = _aark_evidence_penalty(item)
         if aark_penalty:
             item["score"] -= aark_penalty * 0.04
-            if item["score"] < min_score:
+            if item["score"] < min_score and not item.get("lexical_match"):
                 continue
         adjusted_output.append(item)
     output = sorted(adjusted_output, key=lambda item: item["score"], reverse=True)
@@ -1001,6 +1201,8 @@ def _build_prompt(
         context_parts = []
         for i, s in enumerate(sources, 1):
             header = f"[문서 {i}] {s['source']}"
+            if s.get("date"):
+                header += f" (작성일 {s['date']})"
             if s["url"]:
                 header += f"\nURL: {s['url']}"
             context_parts.append(f"{header}\n{s['content']}")
@@ -1124,8 +1326,9 @@ async def _rewrite_query(query: str, history: list[dict] | None) -> str | None:
 - 대명사(그것, 이것, 그 규정 등)와 생략된 주어를 대화에서 언급된 구체적인 명사로 대체하세요.
 - 대화에서 다룬 핵심 주제와 키워드를 반드시 검색 쿼리에 포함하세요.
 - 후속 질문이 이미 독립적이라면 그대로 반환하세요.
+- 후속 질문이 다른 종목(포뮬러, 바하, EV 등)을 말하면 이전 종목 이름은 넣지 마세요.
 - 검색 쿼리는 자연스러운 한국어 문장이나 구(phrase)로 작성하세요. 단어 1~2개로 축약하지 마세요.
-- 검색 쿼리만 출력하고, 설명이나 부가 텍스트는 추가하지 마세요.
+- 검색 쿼리 한 줄만 출력하고, 설명이나 부가 텍스트는 추가하지 마세요.
 
 예시:
 - 대화: "방화벽이 뭐야?" → 어시스턴트 답변 → 후속: "그 규정에 대해 더 알려줘" → 쿼리: "방화벽 규정 상세 내용"
@@ -1138,27 +1341,37 @@ async def _rewrite_query(query: str, history: list[dict] | None) -> str | None:
 
 검색 쿼리:"""
 
-    try:
-        loop = asyncio.get_event_loop()
-        response = await loop.run_in_executor(
-            None,
-            lambda: _gemini.models.generate_content(
-                model=MODEL_CONFIG[UTILITY_MODEL_KEY]["model_id"],
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    max_output_tokens=150,
-                    thinking_config=types.ThinkingConfig(thinking_level="medium"),
-                ),
-            ),
-        )
-        rewritten = response.text.strip()
-        logger.warning("Query rewrite: '%s' -> '%s'", query, rewritten)
-        if rewritten and rewritten != query and _preserves_query_identifiers(query, rewritten):
-            return rewritten
-        return _contextual_fallback_query(query, history)
-    except Exception as e:
-        logger.warning("Query rewrite failed, using original: %s", e)
-        return _contextual_fallback_query(query, history)
+    text = await _generate_utility(
+        "Query rewrite",
+        prompt,
+        max_output_tokens=REWRITE_MAX_OUTPUT_TOKENS,
+        thinking_level=REWRITE_THINKING_LEVEL,
+        timeout_s=REWRITE_TIMEOUT_S,
+    )
+    rewritten = _clean_rewrite(text)
+    logger.warning("Query rewrite: '%s' -> '%s'", query, rewritten)
+    if rewritten and rewritten != query and _preserves_query_identifiers(query, rewritten):
+        return rewritten
+    return _contextual_fallback_query(query, history)
+
+
+_REWRITE_ROLE_LABEL_RE = re.compile(r"^\s*(사용자|어시스턴트|user|assistant|model)\s*:", re.IGNORECASE)
+
+
+def _clean_rewrite(text: str | None) -> str | None:
+    """First line of the rewrite, without a label or quotes.
+
+    A line that starts with a conversation role ("User: 바하는? (") is the
+    model echoing the history instead of writing a query.
+    """
+    if not text:
+        return None
+    line = next((line.strip() for line in text.splitlines() if line.strip()), "")
+    line = re.sub(r"^(검색\s*쿼리|쿼리)\s*:\s*", "", line)
+    line = line.strip().strip("\"'`“”‘’").strip()
+    if not line or _REWRITE_ROLE_LABEL_RE.match(line):
+        return None
+    return line
 
 
 def _compress_history(history: list[dict]) -> list[dict]:
@@ -1225,12 +1438,34 @@ def _classify_error(e: Exception, provider: str) -> str:
     return _error_details(e, provider)["user_message"]
 
 
+class _GenerationTimeout(RuntimeError):
+    """The model stayed silent past a deadline.
+
+    The message starts with "timeout" so ``_error_details`` reports the
+    timeout code and the chain moves to the next model.
+    """
+
+
+# STOP 이 아닌 종료는 답이 끝까지 나오지 않았다는 뜻이다.  그대로 두면 잘린 답이
+# 완성된 답처럼 보인다.
+_FINISH_OK = {None, "STOP", "FINISH_REASON_UNSPECIFIED"}
+_FINISH_NOTICE = {"MAX_TOKENS": "답변이 길이 제한에 걸려 여기서 끊겼습니다."}
+_FINISH_NOTICE_DEFAULT = "답변 생성이 중간에 중단되었습니다."
+
+
 async def _stream_gemini(
     contents: list,
     model_key: str,
     fallback_from: str | None = None,
 ) -> AsyncIterator[str]:
-    """Stream Gemini with structured model, error, and usage metadata."""
+    """Stream Gemini with structured model, error, and usage metadata.
+
+    Uses the SDK's async client so that a deadline can actually cancel the
+    request: a thread blocked in the sync iterator could not be interrupted.
+    Until the first visible text the model has ``FIRST_TOKEN_TIMEOUT_S`` in
+    total, so a silent model is abandoned while the chain can still fall
+    back; after that each chunk must arrive within ``CHUNK_IDLE_TIMEOUT_S``.
+    """
     model_config = MODEL_CONFIG[model_key]
     input_tokens = 0
     output_tokens = 0
@@ -1239,28 +1474,47 @@ async def _stream_gemini(
     finish_reason = None
     emitted_model = False
     emitted_text = False
+    stream = None
+    loop = asyncio.get_running_loop()
+    first_text_deadline = loop.time() + FIRST_TOKEN_TIMEOUT_S
+
+    async def within_deadline(make_awaitable):
+        if emitted_text:
+            budget = CHUNK_IDLE_TIMEOUT_S
+            message = f"timeout: no chunk for {CHUNK_IDLE_TIMEOUT_S}s"
+        else:
+            budget = min(CHUNK_IDLE_TIMEOUT_S, first_text_deadline - loop.time())
+            message = f"timeout: no visible text within {FIRST_TOKEN_TIMEOUT_S}s"
+        if budget <= 0:
+            raise _GenerationTimeout(message)
+        try:
+            return await asyncio.wait_for(make_awaitable(), budget)
+        except TimeoutError as exc:
+            raise _GenerationTimeout(message) from exc
 
     try:
         config_kwargs: dict = {
             "system_instruction": SYSTEM_PROMPT,
-            "max_output_tokens": 4096,
+            "max_output_tokens": ANSWER_MAX_OUTPUT_TOKENS,
+            "http_options": types.HttpOptions(timeout=ANSWER_HTTP_TIMEOUT_MS),
         }
         if model_config["thinking_level"]:
             config_kwargs["thinking_config"] = types.ThinkingConfig(
                 thinking_level=model_config["thinking_level"]
             )
 
-        response = _gemini.models.generate_content_stream(
-            model=model_config["model_id"],
-            contents=contents,
-            config=types.GenerateContentConfig(**config_kwargs),
+        stream = await within_deadline(
+            lambda: _gemini.aio.models.generate_content_stream(
+                model=model_config["model_id"],
+                contents=contents,
+                config=types.GenerateContentConfig(**config_kwargs),
+            )
         )
-
-        loop = asyncio.get_event_loop()
-        it = iter(response)
+        iterator = stream.__aiter__()
         while True:
-            chunk = await loop.run_in_executor(None, next, it, _STREAM_DONE)
-            if chunk is _STREAM_DONE:
+            try:
+                chunk = await within_deadline(lambda: anext(iterator))
+            except StopAsyncIteration:
                 break
             resolved_model = getattr(chunk, "model_version", None) or resolved_model
             if not emitted_model:
@@ -1285,20 +1539,29 @@ async def _stream_gemini(
                     output_tokens = um.candidates_token_count
                 if hasattr(um, "thoughts_token_count") and um.thoughts_token_count is not None:
                     thinking_tokens = um.thoughts_token_count
-            candidates = getattr(chunk, "candidates", None) or []
-            if candidates:
-                reason = getattr(candidates[0], "finish_reason", None)
-                if reason is not None:
-                    finish_reason = getattr(reason, "name", None) or str(reason)
+            finish_reason = _finish_reason_name(chunk) or finish_reason
         if not emitted_text:
-            raise RuntimeError("model returned no visible text")
+            raise RuntimeError(f"model returned no visible text (finish_reason={finish_reason})")
         _set_model_health(model_key, True, resolved_model=resolved_model)
     except Exception as e:
-        logger.exception("Gemini streaming error: %s", e)
+        if isinstance(e, _GenerationTimeout):
+            logger.warning("Gemini %s %s", model_key, e)
+        else:
+            logger.exception("Gemini streaming error: %s", e)
         _set_model_health(model_key, False, error=str(e)[:500])
         error_data = json.dumps(_error_details(e, "Gemini"), ensure_ascii=False)
         yield f"event: error\ndata: {error_data}\n\n"
         return
+    finally:
+        aclose = getattr(stream, "aclose", None)
+        if aclose is not None:
+            with suppress(Exception):
+                await aclose()
+
+    if finish_reason not in _FINISH_OK:
+        notice = _FINISH_NOTICE.get(finish_reason, _FINISH_NOTICE_DEFAULT)
+        notice_text = f"\n\n---\n*{notice}*"
+        yield f"event: token\ndata: {json.dumps(notice_text, ensure_ascii=False)}\n\n"
 
     usage_data = json.dumps({
         "input_tokens": input_tokens,
@@ -1732,8 +1995,21 @@ def _balance_candidate_pool(sources: list[dict], limit: int) -> list[dict]:
     return selected
 
 
-async def _rerank_results(query: str, sources: list[dict], limit: int = 7) -> list[dict]:
-    """Re-rank search results using LLM-based relevance scoring."""
+async def _rerank_results(
+    query: str,
+    sources: list[dict],
+    limit: int = 7,
+    search_query: str | None = None,
+) -> list[dict]:
+    """Re-rank search results using LLM-based relevance scoring.
+
+    ``search_query`` is the standalone rewrite of a follow-up question.  The
+    reranker sees it next to the user's words, because "바하는?" alone does
+    not say what is being asked about.
+
+    On any failure the vector order is kept.  A successful rerank marks every
+    returned item with ``rerank_score``.
+    """
     if not sources or len(sources) <= 1:
         return sources[:limit]
 
@@ -1742,60 +2018,60 @@ async def _rerank_results(query: str, sources: list[dict], limit: int = 7) -> li
         docs.append(f"[{i}] {s['source']}\n{_rerank_excerpt(s)}")
     docs_text = "\n\n".join(docs)
 
+    question = f"질문: {query}"
+    if search_query and search_query != query:
+        question += f"\n(대화 맥락을 반영한 검색어: {search_query})"
+
     prompt = f"""다음 검색 결과가 사용자의 질문에 직접 답하는 정도를 0-10점으로 평가하세요.
 문서 종류나 명목상 권위는 점수에 반영하지 마세요. 단어만 겹치고 종목·부품·조건이 다르면 낮게 평가하세요.
 AARK의 `미해결` 또는 `답변 없음` 자료가 질문을 반복할 뿐 직접 답하지 않으면 낮게 평가하세요.
 JSON 배열로만 응답하세요: [{{"index": 0, "score": 8}}, ...]
 
-질문: {query}
+{question}
 
 검색 결과:
 {docs_text}"""
 
-    try:
-        loop = asyncio.get_event_loop()
-        response = await loop.run_in_executor(
-            None,
-            lambda: _gemini.models.generate_content(
-                model=MODEL_CONFIG[UTILITY_MODEL_KEY]["model_id"],
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    max_output_tokens=700,
-                    response_mime_type="application/json",
-                    thinking_config=types.ThinkingConfig(thinking_level="medium"),
-                ),
-            ),
-        )
-        text = response.text.strip()
-        # Extract JSON array from response
-        match = re.search(r'\[.*\]', text, re.DOTALL)
-        if not match:
-            return sources[:limit]
-        scores = json.loads(match.group())
-        score_map = {
-            int(item["index"]): float(item["score"])
-            for item in scores
-            if isinstance(item, dict)
-            and isinstance(item.get("index"), int)
-            and 0 <= item["index"] < len(sources)
-            and isinstance(item.get("score"), (int, float))
-        }
-        if not score_map:
-            return sources[:limit]
-
-        # Filter low-relevance results and re-sort
-        reranked = []
-        for i, s in enumerate(sources):
-            relevance = max(0.0, score_map.get(i, 0) - _aark_evidence_penalty(s))
-            if relevance >= 3:
-                item = dict(s)
-                item["rerank_score"] = relevance
-                reranked.append(item)
-        reranked.sort(key=lambda x: (x.get("rerank_score", 0), x.get("score", 0)), reverse=True)
-        return reranked[:limit]
-    except Exception as e:
-        logger.warning("Re-ranking failed, using original results: %s", e)
+    text = await _generate_utility(
+        "Re-ranking",
+        prompt,
+        max_output_tokens=RERANK_MAX_OUTPUT_TOKENS,
+        thinking_level=RERANK_THINKING_LEVEL,
+        timeout_s=RERANK_TIMEOUT_S,
+        response_mime_type="application/json",
+    )
+    if text is None:
         return sources[:limit]
+    try:
+        match = re.search(r"\[.*\]", text, re.DOTALL)
+        scores = json.loads(match.group()) if match else []
+    except (json.JSONDecodeError, TypeError) as exc:
+        logger.warning("Re-ranking returned unparsable JSON, using original results: %s", exc)
+        return sources[:limit]
+    score_map = {
+        int(item["index"]): float(item["score"])
+        for item in scores
+        if isinstance(item, dict)
+        and isinstance(item.get("index"), int)
+        and 0 <= item["index"] < len(sources)
+        and isinstance(item.get("score"), (int, float))
+    }
+    if not score_map:
+        logger.warning("Re-ranking returned no usable scores, using original results")
+        return sources[:limit]
+
+    scored = []
+    for i, s in enumerate(sources):
+        item = dict(s)
+        item["rerank_score"] = max(0.0, score_map.get(i, 0) - _aark_evidence_penalty(s))
+        scored.append(item)
+    scored.sort(key=lambda x: (x["rerank_score"], x.get("score", 0)), reverse=True)
+    kept = [item for item in scored if item["rerank_score"] >= RERANK_MIN_SCORE]
+    if len(kept) < RERANK_MIN_KEEP:
+        # 재순위 모델이 전부를 낮게 매기면 근거가 0개가 된다.  관련 없는 문서는 인용하지
+        # 말라는 규칙이 프롬프트에 있으므로, 비워 두는 것보다 상위 몇 개를 남기는 편이 안전하다.
+        kept = scored[: min(RERANK_MIN_KEEP, len(scored))]
+    return kept[:limit]
 
 
 async def search_and_stream(
@@ -1807,6 +2083,7 @@ async def search_and_stream(
     category: str | None = None,
     competition: str | None = None,
     confidence: list[str] | None = None,
+    exclude_qna_post_ids: set | None = None,
 ) -> AsyncIterator[str]:
     """
     Async generator that yields SSE-formatted events:
@@ -1818,7 +2095,11 @@ async def search_and_stream(
 
     history: list of {"role": "user"|"assistant", "content": str} for multi-turn context.
     collections: list of collection keys ("qna", "rules") to search.
-    Model routing is fixed: Gemini Flash first, then Gemini Pro on failure.
+    exclude_qna_post_ids: Q&A posts to drop from the candidates.  Only the
+        answer evaluation uses it, so that a question cannot be answered by
+        retrieving its own official answer.
+    Model routing is fixed: MODEL_CHAIN in order (Gemini Flash, then the
+    previous Flash, then Flash-Lite), moving on only before the first token.
     """
     # Legacy callers may still pass ``confidence``; it is intentionally
     # ignored so AARK retrieval always covers the complete collection.
@@ -1916,10 +2197,17 @@ async def search_and_stream(
             if _source_matches_competition(source, competition, alternatives)
         ]
 
+    if exclude_qna_post_ids:
+        sources = [
+            source
+            for source in sources
+            if not (source.get("collection") == "qna" and source.get("post_id") in exclude_qna_post_ids)
+        ]
+
     # Re-rank results for relevance
     retrieval_ms = round((time.monotonic() - retrieval_started) * 1000)
     rerank_started = time.monotonic()
-    sources = await _rerank_results(query, sources, limit)
+    sources = await _rerank_results(query, sources, limit, search_query if rewritten else None)
     rerank_ms = round((time.monotonic() - rerank_started) * 1000)
 
     retrieval_event = {
@@ -1928,6 +2216,7 @@ async def search_and_stream(
         "category": category,
         "retrieval_ms": retrieval_ms,
         "rerank_ms": rerank_ms,
+        "reranked": any("rerank_score" in source for source in sources),
         "result_count": len(sources),
     }
     yield f"event: retrieval\ndata: {json.dumps(retrieval_event, ensure_ascii=False)}\n\n"

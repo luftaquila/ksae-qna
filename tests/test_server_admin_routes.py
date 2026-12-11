@@ -190,3 +190,21 @@ def test_read_only_admin_views_answer(ids):
     assert _call("GET", "/api/admin/turns?date_from=12-01", ids["admin"]).status_code == 400
     assert _call("GET", "/api/admin/payments?status=bogus", ids["admin"]).status_code == 400
     assert _call("GET", "/api/admin/payments/NOPE", ids["admin"]).status_code == 404
+
+
+# Qdrant 를 재시작하거나 모델이 모두 꺼져도 로그인·결제 리턴·웹훅은 받아야 한다.
+# readiness 가 그것까지 묶으면 Service 에서 파드가 빠져 사이트 전체가 내려간다.
+def test_ready_depends_only_on_the_database(ids, monkeypatch):
+    def must_not_be_called():
+        raise AssertionError("/ready must not check Qdrant or models")
+
+    monkeypatch.setattr(server, "get_health_status", must_not_be_called)
+
+    ok = _call("GET", "/ready", ids["user"])
+    assert ok.status_code == 200
+    assert ok.json() == {"status": "ready", "database": True}
+
+    monkeypatch.setattr(server, "check_db_health", lambda: False)
+    down = _call("GET", "/ready", ids["user"])
+    assert down.status_code == 503
+    assert down.json()["status"] == "not_ready"
