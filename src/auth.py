@@ -307,6 +307,13 @@ def init_db() -> None:
     except sqlite3.OperationalError:
         pass
 
+    # 오류 턴의 이용권을 실제로 돌려줬는지.  무제한 모드에서는 차감도 환불도 없다.
+    # 이 열이 생기기 전 행은 NULL 로 남는다(기록 없음).
+    try:
+        conn.execute("ALTER TABLE chat_turns ADD COLUMN credit_refunded INTEGER")
+    except sqlite3.OperationalError:
+        pass
+
     # 관리자가 준 무료 이용권.  잔액을 절대값으로 덮어쓰던 "조정"을 대신한다.
     # 지급은 무료분(credits - paid_credits)만 늘리고, 회수도 그 범위 안에서만 한다.
     # bulk_id 는 "전체 지급" 한 번에 만들어진 행을 묶는다.
@@ -599,6 +606,9 @@ def admin_refill_credits_to_floor(target: int) -> dict:
             "관리자 즉시 기본 제공량 지급",
         )
         conn.commit()
+        # 자동 지급을 놓친 달에 관리자가 대신 지급했다는 표시.  월 원장에 넣으면
+        # 1일에 먼저 누른 수동 지급이 그달 자동 지급을 막으므로 따로 둔다.
+        set_site_setting("manual_refill_period", datetime.now(KST).strftime("%Y-%m"))
         return {
             "target_credits": target,
             "affected_users": affected_users,
@@ -1053,7 +1063,7 @@ def live_credit_lots(user_id: int) -> list[dict]:
     return [{"remaining": int(r["remaining"]), "expires_at": r["expires_at"]} for r in rows]
 
 
-def refund_credit(user_id: int, amount: int = 1, memo: str = "환불") -> None:
+def refund_credit(user_id: int, amount: int = 1, memo: str = "환불") -> bool:
     """Refund credits back to a user (e.g. on LLM error).
 
     The refund lands in the free portion. Which bucket the failed question
@@ -1061,9 +1071,12 @@ def refund_credit(user_id: int, amount: int = 1, memo: str = "환불") -> None:
     fault on our side belongs in the free bucket rather than being counted as
     something the user bought. The asymmetry favours the user, which is the
     right direction for an error we caused.
+
+    Returns whether credits were actually returned; unlimited mode charged
+    nothing, so it refunds nothing.
     """
     if is_unlimited_credits():
-        return
+        return False
     conn = _get_conn()
     conn.execute(
         "UPDATE users SET credits = credits + ?, updated_at = datetime('now') WHERE id = ?",
@@ -1075,6 +1088,7 @@ def refund_credit(user_id: int, amount: int = 1, memo: str = "환불") -> None:
     )
     conn.commit()
     conn.close()
+    return True
 
 
 def add_credits(user_id: int, amount: int) -> int | None:
@@ -1360,6 +1374,7 @@ def complete_chat_turn(
     first_token_ms: int | None,
     generation_ms: int | None,
     total_ms: int | None,
+    credit_refunded: bool | None = None,
 ) -> None:
     """Finalize all observable fields for a chat turn atomically."""
     conn = _get_conn()
@@ -1373,7 +1388,8 @@ def complete_chat_turn(
             error_code = ?, error_message = ?, finish_reason = ?,
             input_tokens = ?, output_tokens = ?, thinking_tokens = ?,
             retrieval_ms = ?, rerank_ms = ?, first_token_ms = ?,
-            generation_ms = ?, total_ms = ?, completed_at = datetime('now')
+            generation_ms = ?, total_ms = ?, credit_refunded = ?,
+            completed_at = datetime('now')
         WHERE id = ?
         """,
         (
@@ -1398,6 +1414,7 @@ def complete_chat_turn(
             first_token_ms,
             generation_ms,
             total_ms,
+            None if credit_refunded is None else int(bool(credit_refunded)),
             turn_id,
         ),
     )

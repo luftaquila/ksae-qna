@@ -86,6 +86,28 @@ def _balance(user_id: int) -> tuple[int, int]:
     return int(row["credits"]), int(row["paid_credits"])
 
 
+@pytest.mark.parametrize(
+    "method, path",
+    [
+        ("GET", "/api/admin/attention"),
+        ("GET", "/api/admin/revenue"),
+        ("GET", "/api/admin/freshness"),
+        ("GET", "/api/admin/turns"),
+        ("GET", "/api/admin/users"),
+        ("GET", "/api/admin/users/1/detail"),
+        ("POST", "/api/admin/users/1/grants"),
+        ("POST", "/api/admin/grants/1/revoke"),
+        ("POST", "/api/admin/credits/grant-all"),
+        ("GET", "/api/admin/payments/ORDER"),
+        ("PATCH", "/api/admin/settings"),
+    ],
+)
+def test_admin_routes_refuse_ordinary_users(ids, method, path):
+    body = {"amount": 1, "reason": "x"} if method == "POST" else ({} if method == "PATCH" else None)
+    response = _call(method, path, ids["user"], json=body)
+    assert response.status_code == 403
+
+
 def test_a_partial_settings_save_leaves_every_other_value_alone(ids):
     auth.set_site_setting("unlimited_credits", "true")
     auth.set_site_setting("default_credits", "30")
@@ -151,3 +173,20 @@ def test_grant_and_revoke_through_the_api(ids):
 
     everyone = _call("POST", "/api/admin/credits/grant-all", ids["admin"], json={"amount": 2, "reason": "점검"})
     assert everyone.json()["affected_users"] == 2
+
+    detail = _call("GET", f"/api/admin/users/{ids['user']}/detail", ids["admin"]).json()
+    assert [g["reason"] for g in detail["grants"]] == ["점검", "보상"]
+
+
+def test_read_only_admin_views_answer(ids):
+    users = _call("GET", "/api/admin/users?period=7d", ids["admin"])
+    assert users.status_code == 200
+    assert {u["email"] for u in users.json()["users"]} == {ADMIN_EMAIL, "user@example.com"}
+    assert _call("GET", "/api/admin/users?period=1y", ids["admin"]).status_code == 400
+
+    assert _call("GET", "/api/admin/attention", ids["admin"]).status_code == 200
+    assert _call("GET", "/api/admin/revenue", ids["admin"]).json()["revenue"]["fee_rate"] == 3.5
+    assert _call("GET", "/api/admin/turns?status=problem", ids["admin"]).json()["total"] == 0
+    assert _call("GET", "/api/admin/turns?date_from=12-01", ids["admin"]).status_code == 400
+    assert _call("GET", "/api/admin/payments?status=bogus", ids["admin"]).status_code == 400
+    assert _call("GET", "/api/admin/payments/NOPE", ids["admin"]).status_code == 404

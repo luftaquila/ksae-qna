@@ -53,7 +53,6 @@ from src.auth import (
     get_recent_messages,
     get_site_setting,
     live_credit_lots,
-    get_all_users_token_usage_by_model,
     get_admin_overview_stats,
     get_user_token_usage_by_model,
     get_or_create_review_user,
@@ -69,8 +68,6 @@ from src.auth import (
     is_admin,
     is_unlimited_credits,
     list_all_sessions,
-    list_all_users,
-    list_chat_turns,
     list_sessions,
     oauth,
     set_auth_cookie,
@@ -84,6 +81,8 @@ from src.chat import (
     MODEL_CONFIG,
     PRIMARY_MODEL_KEY,
     PROMPT_VERSION,
+    check_qdrant_health,
+    get_collection_freshness,
     get_public_collections,
     get_all_models_admin,
     get_health_status,
@@ -885,8 +884,9 @@ async def chat(request: Request, req: ChatRequest):
                 full_text = "답변 생성 중 내부 오류가 발생했습니다. 이용권은 환불되었습니다."
                 await queue.put(f"event: token\ndata: {json.dumps(full_text, ensure_ascii=False)}\n\n")
         finally:
+            credit_refunded = False
             if has_error:
-                refund_credit(user["id"], credits_needed, "오류 환불")
+                credit_refunded = refund_credit(user["id"], credits_needed, "오류 환불")
 
             total_ms = round((time.monotonic() - started_at) * 1000)
             generation_ms = (
@@ -938,6 +938,7 @@ async def chat(request: Request, req: ChatRequest):
                     first_token_ms=first_token_ms,
                     generation_ms=generation_ms,
                     total_ms=total_ms,
+                    credit_refunded=credit_refunded,
                 )
             except Exception:
                 logger.exception("Failed to persist completed chat turn %s", turn_id)
@@ -1015,43 +1016,77 @@ async def admin_check(request: Request):
     return {"admin": True, "email": user["email"]}
 
 
+_PERIOD_DAYS = {"7d": 7, "30d": 30, "all": None}
+_ADMIN_REQUIRED = {"error": "관리자 권한이 필요합니다"}
+
+
+def _token_cost_usd(
+    model: str | None, input_tokens: int, output_tokens: int, thinking_tokens: int
+) -> float:
+    """기록된 토큰 수 x MODEL_CONFIG 단가(USD / 1M 토큰).
+
+    모델이 비어 있거나 모르는 키면 기본 모델 단가로 계산한다 — 운영 현황이
+    예전부터 쓰던 기준이다.
+    """
+    config = MODEL_CONFIG.get(model or "") or MODEL_CONFIG.get(PRIMARY_MODEL_KEY)
+    if not config:
+        return 0.0
+    pricing = config["pricing"]
+    return (
+        (input_tokens or 0) * pricing["input"]
+        + (output_tokens or 0) * pricing["output"]
+        + (thinking_tokens or 0) * pricing["thinking"]
+    ) / 1_000_000
+
+
 @app.get("/api/admin/users")
 async def admin_users(request: Request):
     if not is_admin(request):
-        return JSONResponse({"error": "관리자 권한이 필요합니다"}, status_code=403)
-    users = list_all_users()
-    usage_map = get_all_users_token_usage_by_model()
-    for u in users:
-        u["model_usage"] = usage_map.get(u["id"], [])
-    return {"users": users}
+        return JSONResponse(_ADMIN_REQUIRED, status_code=403)
+    period = request.query_params.get("period", "30d")
+    if period not in _PERIOD_DAYS:
+        return JSONResponse({"error": "조회 기간이 올바르지 않습니다"}, status_code=400)
+    users = admin_ops.list_users_for_admin(_PERIOD_DAYS[period])
+    for user in users:
+        user["cost_usd"] = round(
+            sum(
+                _token_cost_usd(
+                    usage["model"],
+                    usage["input_tokens"],
+                    usage["output_tokens"],
+                    usage["thinking_tokens"],
+                )
+                for usage in user["model_usage"]
+            ),
+            6,
+        )
+    return {"users": users, "period": period}
 
 
 @app.get("/api/admin/overview")
 async def admin_overview(request: Request):
     if not is_admin(request):
-        return JSONResponse({"error": "관리자 권한이 필요합니다"}, status_code=403)
+        return JSONResponse(_ADMIN_REQUIRED, status_code=403)
     period = request.query_params.get("period", "30d")
-    period_days = {"7d": 7, "30d": 30, "all": None}
-    if period not in period_days:
+    if period not in _PERIOD_DAYS:
         return JSONResponse({"error": "조회 기간이 올바르지 않습니다"}, status_code=400)
     try:
         low_threshold = max(0, int(get_site_setting("low_credit_threshold")))
     except (TypeError, ValueError):
         low_threshold = 5
     overview = get_admin_overview_stats(
-        period_days[period],
+        _PERIOD_DAYS[period],
         low_credit_threshold=low_threshold,
     )
     total_cost = 0.0
     for usage in overview["models"]:
-        config = MODEL_CONFIG.get(usage["model"], MODEL_CONFIG[PRIMARY_MODEL_KEY])
-        pricing = config["pricing"]
-        cost = (
-            usage["input_tokens"] * pricing["input"]
-            + usage["output_tokens"] * pricing["output"]
-            + usage["thinking_tokens"] * pricing["thinking"]
-        ) / 1_000_000
-        usage["label"] = config["label"] if usage["model"] in MODEL_CONFIG else "미기록 모델"
+        cost = _token_cost_usd(
+            usage["model"],
+            usage["input_tokens"],
+            usage["output_tokens"],
+            usage["thinking_tokens"],
+        )
+        usage["label"] = MODEL_CONFIG[usage["model"]]["label"] if usage["model"] in MODEL_CONFIG else "미기록 모델"
         usage["estimated_cost_usd"] = round(cost, 6)
         total_cost += cost
     overview["tokens"]["estimated_cost_usd"] = round(total_cost, 6)
@@ -1059,10 +1094,50 @@ async def admin_overview(request: Request):
     return {"overview": overview}
 
 
+@app.get("/api/admin/attention")
+async def admin_attention(request: Request):
+    if not is_admin(request):
+        return JSONResponse(_ADMIN_REQUIRED, status_code=403)
+    qdrant_ok = await asyncio.to_thread(check_qdrant_health)
+    items = admin_ops.get_attention_items(
+        unlimited=is_unlimited_credits(),
+        models=get_all_models_admin() or [],
+        payments_configured=payments.is_configured(),
+        qdrant_ok=qdrant_ok,
+    )
+    return {"items": items}
+
+
+@app.get("/api/admin/revenue")
+async def admin_revenue(request: Request):
+    if not is_admin(request):
+        return JSONResponse(_ADMIN_REQUIRED, status_code=403)
+    return {"revenue": admin_ops.get_revenue_stats(_token_cost_usd)}
+
+
+@app.get("/api/admin/freshness")
+async def admin_freshness(request: Request):
+    if not is_admin(request):
+        return JSONResponse(_ADMIN_REQUIRED, status_code=403)
+    force = request.query_params.get("refresh") == "1"
+    search = await asyncio.to_thread(get_collection_freshness, force)
+    return {"search": search, "crawl": admin_ops.read_crawl_meta()}
+
+
+@app.get("/api/admin/users/{user_id}/detail")
+async def admin_user_detail(user_id: int, request: Request):
+    if not is_admin(request):
+        return JSONResponse(_ADMIN_REQUIRED, status_code=403)
+    detail = admin_ops.get_user_admin_detail(user_id)
+    if detail is None:
+        return JSONResponse({"error": "사용자를 찾을 수 없습니다"}, status_code=404)
+    return detail
+
+
 @app.post("/api/admin/users/{user_id}/grants")
 async def admin_grant_credits(user_id: int, body: CreditGrantRequest, request: Request):
     if not is_admin(request):
-        return JSONResponse({"error": "관리자 권한이 필요합니다"}, status_code=403)
+        return JSONResponse(_ADMIN_REQUIRED, status_code=403)
     try:
         result = admin_ops.grant_free_credits(user_id, body.amount, body.reason)
     except ValueError:
@@ -1082,7 +1157,7 @@ _REVOKE_ERRORS = {
 @app.post("/api/admin/grants/{grant_id}/revoke")
 async def admin_revoke_grant(grant_id: int, request: Request):
     if not is_admin(request):
-        return JSONResponse({"error": "관리자 권한이 필요합니다"}, status_code=403)
+        return JSONResponse(_ADMIN_REQUIRED, status_code=403)
     result = admin_ops.revoke_credit_grant(grant_id)
     if not result["ok"]:
         status_code, message = _REVOKE_ERRORS[result["code"]]
@@ -1093,7 +1168,7 @@ async def admin_revoke_grant(grant_id: int, request: Request):
 @app.post("/api/admin/credits/grant-all")
 async def admin_grant_all(body: CreditGrantRequest, request: Request):
     if not is_admin(request):
-        return JSONResponse({"error": "관리자 권한이 필요합니다"}, status_code=403)
+        return JSONResponse(_ADMIN_REQUIRED, status_code=403)
     try:
         result = admin_ops.grant_free_credits_to_all(body.amount, body.reason)
     except ValueError:
@@ -1104,7 +1179,7 @@ async def admin_grant_all(body: CreditGrantRequest, request: Request):
 @app.post("/api/admin/credits/monthly-refill")
 async def admin_monthly_refill_now(request: Request):
     if not is_admin(request):
-        return JSONResponse({"error": "관리자 권한이 필요합니다"}, status_code=403)
+        return JSONResponse(_ADMIN_REQUIRED, status_code=403)
     result = admin_refill_credits_to_floor(get_monthly_refill_credits())
     return {"ok": True, **result}
 
@@ -1112,56 +1187,77 @@ async def admin_monthly_refill_now(request: Request):
 @app.get("/api/admin/users/{user_id}/token-usage")
 async def admin_user_token_usage(user_id: int, request: Request):
     if not is_admin(request):
-        return JSONResponse({"error": "관리자 권한이 필요합니다"}, status_code=403)
+        return JSONResponse(_ADMIN_REQUIRED, status_code=403)
     return {"usage": get_user_token_usage_by_model(user_id)}
 
 
 @app.get("/api/admin/users/{user_id}/transactions")
 async def admin_user_transactions(user_id: int, request: Request):
     if not is_admin(request):
-        return JSONResponse({"error": "관리자 권한이 필요합니다"}, status_code=403)
+        return JSONResponse(_ADMIN_REQUIRED, status_code=403)
     return {"transactions": get_transactions(user_id, limit=100)}
 
 
 @app.get("/api/admin/sessions")
 async def admin_all_sessions(request: Request):
     if not is_admin(request):
-        return JSONResponse({"error": "관리자 권한이 필요합니다"}, status_code=403)
+        return JSONResponse(_ADMIN_REQUIRED, status_code=403)
     return {"sessions": list_all_sessions()}
 
 
 @app.get("/api/admin/users/{user_id}/sessions")
 async def admin_user_sessions(user_id: int, request: Request):
     if not is_admin(request):
-        return JSONResponse({"error": "관리자 권한이 필요합니다"}, status_code=403)
+        return JSONResponse(_ADMIN_REQUIRED, status_code=403)
     return {"sessions": list_all_sessions(user_id)}
 
 
 @app.get("/api/admin/sessions/{session_id}/messages")
 async def admin_session_messages(session_id: int, request: Request):
     if not is_admin(request):
-        return JSONResponse({"error": "관리자 권한이 필요합니다"}, status_code=403)
+        return JSONResponse(_ADMIN_REQUIRED, status_code=403)
     return {"messages": admin_get_messages(session_id)}
 
 
 @app.get("/api/admin/models")
 async def admin_models_list(request: Request):
     if not is_admin(request):
-        return JSONResponse({"error": "관리자 권한이 필요합니다"}, status_code=403)
+        return JSONResponse(_ADMIN_REQUIRED, status_code=403)
     return {"models": get_all_models_admin()}
 
 
 @app.get("/api/admin/turns")
-async def admin_turns_list(request: Request, limit: int = 100, status: str | None = None):
+async def admin_turns_list(
+    request: Request,
+    limit: int = 100,
+    offset: int = 0,
+    status: str = "",
+    retrieval: str = "",
+    date_from: str = "",
+    date_to: str = "",
+):
+    """질문 처리 기록. status=problem 은 오류·부분 오류·폴백을 함께 본다."""
     if not is_admin(request):
-        return JSONResponse({"error": "관리자 권한이 필요합니다"}, status_code=403)
-    return {"turns": list_chat_turns(limit=limit, status=status)}
+        return JSONResponse(_ADMIN_REQUIRED, status_code=403)
+    try:
+        result = admin_ops.list_turn_log(
+            status=status,
+            retrieval=retrieval,
+            date_from=date_from,
+            date_to=date_to,
+            limit=limit,
+            offset=offset,
+        )
+    except ValueError:
+        return JSONResponse({"error": "조회 조건이 올바르지 않습니다"}, status_code=400)
+    result["model_labels"] = {key: config["label"] for key, config in MODEL_CONFIG.items()}
+    return result
 
 
 @app.patch("/api/admin/models/{model_key}")
 async def admin_toggle_model(model_key: str, body: ModelToggleRequest, request: Request):
     if not is_admin(request):
-        return JSONResponse({"error": "관리자 권한이 필요합니다"}, status_code=403)
+        return JSONResponse(_ADMIN_REQUIRED, status_code=403)
     if model_key not in ROUTING_MODEL_KEYS:
         return JSONResponse({"error": "존재하지 않는 모델입니다"}, status_code=404)
     set_model_admin_settings(model_key, body.enabled)
@@ -1171,7 +1267,7 @@ async def admin_toggle_model(model_key: str, body: ModelToggleRequest, request: 
 @app.get("/api/admin/settings")
 async def admin_get_settings(request: Request):
     if not is_admin(request):
-        return JSONResponse({"error": "관리자 권한이 필요합니다"}, status_code=403)
+        return JSONResponse(_ADMIN_REQUIRED, status_code=403)
     return {"settings": get_all_site_settings()}
 
 
@@ -1188,7 +1284,7 @@ _INT_SETTINGS = (
 @app.patch("/api/admin/settings")
 async def admin_update_settings(body: SiteSettingsRequest, request: Request):
     if not is_admin(request):
-        return JSONResponse({"error": "관리자 권한이 필요합니다"}, status_code=403)
+        return JSONResponse(_ADMIN_REQUIRED, status_code=403)
     sent = body.model_fields_set
     saved: list[str] = []
     for key in _INT_SETTINGS:
@@ -1214,20 +1310,47 @@ async def admin_update_settings(body: SiteSettingsRequest, request: Request):
     return {"ok": True, "saved": saved, "settings": get_all_site_settings()}
 
 
+def _admin_payment_detail(row: dict) -> dict:
+    return _admin_payment(row) | {
+        "lot_quantity": row.get("lot_quantity"),
+        "lot_remaining": row.get("lot_remaining"),
+        "lot_expires_at": row.get("lot_expires_at"),
+        "refund": admin_ops.refund_eligibility(row),
+    }
+
+
 @app.get("/api/admin/payments")
-async def admin_payments(request: Request):
+async def admin_payments(request: Request, q: str = "", status: str = ""):
     if not is_admin(request):
-        return JSONResponse({"error": "관리자 권한이 필요합니다"}, status_code=403)
-    return {"payments": [_admin_payment(row) for row in payments.list_orders(limit=200)]}
+        return JSONResponse(_ADMIN_REQUIRED, status_code=403)
+    try:
+        rows = admin_ops.search_orders(q, status, limit=200)
+    except ValueError:
+        return JSONResponse({"error": "조회 조건이 올바르지 않습니다"}, status_code=400)
+    return {"payments": [_admin_payment_detail(row) for row in rows]}
+
+
+@app.get("/api/admin/payments/{order_id}")
+async def admin_payment_detail(order_id: str, request: Request):
+    if not is_admin(request):
+        return JSONResponse(_ADMIN_REQUIRED, status_code=403)
+    row = admin_ops.get_order_with_lot(order_id)
+    if row is None:
+        return JSONResponse({"error": "주문을 찾을 수 없습니다"}, status_code=404)
+    return {"payment": _admin_payment_detail(row)}
 
 
 @app.post("/api/admin/payments/{order_id}/cancel")
 async def admin_payment_cancel(
     order_id: str, body: PaymentCancelRequest, request: Request
 ):
-    """전액 취소.  나이스페이 취소가 성립한 뒤에만 이용권을 회수한다."""
+    """전액 취소.  나이스페이 취소가 성립한 뒤에만 이용권을 회수한다.
+
+    환불규정(7일·미사용) 밖의 주문도 막지는 않는다. 탈퇴로 지급되지 못한 주문처럼
+    관리자가 예외로 처리해야 하는 경우가 있어서, 판정은 화면에서 보여준다.
+    """
     if not is_admin(request):
-        return JSONResponse({"error": "관리자 권한이 필요합니다"}, status_code=403)
+        return JSONResponse(_ADMIN_REQUIRED, status_code=403)
     result = await payments.admin_cancel(order_id, body.reason)
     if not result["ok"]:
         return JSONResponse({"error": result["error"]}, status_code=400)

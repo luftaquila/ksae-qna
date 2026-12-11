@@ -22,6 +22,8 @@ _chat_stub.MODEL_CONFIG = {}
 _chat_stub.PRIMARY_MODEL_KEY = "primary"
 _chat_stub.PROMPT_VERSION = "test"
 for _name in (
+    "check_qdrant_health",
+    "get_collection_freshness",
     "get_public_collections",
     "get_all_models_admin",
     "get_health_status",
