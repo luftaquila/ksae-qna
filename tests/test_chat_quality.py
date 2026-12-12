@@ -906,6 +906,198 @@ def test_rerank_failure_keeps_vector_order_without_scores(monkeypatch):
     assert not any("rerank_score" in s for s in ranked)
 
 
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("fsk 규정에서 축전지 박스에 대해 2027년에 달라진 규정이 뭐야", True),
+        ("작년이랑 바뀐 점 알려줘", True),
+        ("2026 규정과 2027 규정 차이", True),
+        ("포뮬러와 바하 규정 차이", False),
+        ("2026 규정에서 축전지 박스 두께", False),
+        ("축전지 박스 고정 방법을 변경해도 돼?", False),
+    ],
+)
+def test_rule_change_questions_are_told_apart(query, expected):
+    assert chat._asks_rule_change(query) is expected
+
+
+def _rule(name, year, post_id, score=0.5, collection=None):
+    return {
+        "source": name,
+        "content": f"{name} 본문",
+        "url": "",
+        "score": score,
+        "collection": collection or f"rules-{year}",
+        "source_type": "rules",
+        "year": year,
+        "post_id": post_id,
+    }
+
+
+def test_rule_change_rerank_keeps_the_other_year(monkeypatch):
+    sources = [
+        _rule("2027 EF 5.5", "2027", "ef-5-5"),
+        _rule("2027 EF 5.2", "2027", "ef-5-2"),
+        _rule("2027 T 3.7", "2027", "t-3-7"),
+        _rule("2026 제67조", "2026", "s67"),
+        _rule("2026 제65조", "2026", "s65"),
+    ]
+    scores = [{"index": 0, "score": 9}, {"index": 1, "score": 6}, {"index": 2, "score": 5},
+              {"index": 3, "score": 1}, {"index": 4, "score": 2}]
+    calls = []
+    _fake_gemini(monkeypatch, _fake_response(json.dumps(scores)), calls=calls)
+
+    ranked = asyncio.run(
+        chat._rerank_results("2027년에 달라진 축전지 박스 규정", sources, 3)
+    )
+
+    # 2026 조항이 모두 하한 아래여도 재순위가 가장 높게 매긴 2026 조항 하나는 남는다.
+    assert [s["source"] for s in ranked] == ["2027 EF 5.5", "2027 EF 5.2", "2026 제65조"]
+    assert "다른 연도의 규정 조항도" in calls[0]["contents"]
+
+
+def test_rerank_without_year_comparison_drops_low_scores(monkeypatch):
+    sources = [_rule("2027 EF 5.5", "2027", "ef-5-5"), _rule("2026 제65조", "2026", "s65")]
+    calls = []
+    _fake_gemini(
+        monkeypatch, _fake_response(json.dumps([{"index": 0, "score": 9}, {"index": 1, "score": 1}])), calls=calls
+    )
+
+    ranked = asyncio.run(chat._rerank_results("축전지 박스 규정", sources, 1))
+
+    assert [s["source"] for s in ranked] == ["2027 EF 5.5"]
+    assert "다른 연도의 규정 조항도" not in calls[0]["contents"]
+
+
+def test_section_chunks_are_joined_without_repeated_headings():
+    joined = chat._join_section_chunks([
+        "[제12장] 축전지\n[제65조] 축전지 박스\n① 첫 항",
+        "[제12장] 축전지\n[제65조] 축전지 박스\n② 둘째 항",
+    ])
+
+    assert joined == "[제12장] 축전지\n[제65조] 축전지 박스\n① 첫 항\n② 둘째 항"
+
+
+class _SectionQdrant:
+    def __init__(self, sections):
+        self.by_id = {
+            chat.point_id(post_id, index): {"chunk_index": index, "content": content}
+            for post_id, chunks in sections.items()
+            for index, content in enumerate(chunks)
+        }
+        self.calls = []
+
+    def retrieve(self, collection_name, ids, with_payload, with_vectors):
+        self.calls.append(collection_name)
+        # 순서를 뒤집어 돌려줘도 chunk_index 순서로 합쳐야 한다.
+        return [SimpleNamespace(payload=self.by_id[i]) for i in reversed(ids) if i in self.by_id]
+
+
+class _FakeEncoder:
+    def __init__(self):
+        self.texts = []
+
+    def encode(self, text):
+        self.texts.append(text)
+        return SimpleNamespace(tolist=lambda: [0.1, 0.2])
+
+
+def test_rule_change_expands_the_anchor_and_its_counterpart_in_the_other_year(monkeypatch):
+    qdrant = _SectionQdrant({
+        "ef-5-5": ["[2027] EF 5.5\nEF 5.5.1 섀시 내부", "[2027] EF 5.5\nEF 5.5.5 강철 1.25 mm"],
+        "s65": ["[제65조]\n① 프레임 내부", "[제65조]\n⑤ 철판 2mm"],
+    })
+    monkeypatch.setattr(chat, "_qdrant", qdrant)
+    encoder = _FakeEncoder()
+    monkeypatch.setattr(chat, "_model", encoder)
+    searched = []
+
+    def fake_search(vector, col_name, limit, min_score, qf):
+        searched.append(col_name)
+        return [_rule("2026 제65조", "2026", "s65", score=0.8, collection="rules-2026")]
+
+    monkeypatch.setattr(chat, "_search_collection", fake_search)
+    qna = {"source": "Q&A", "content": "[답변] 예", "url": "", "score": 0.4, "collection": "qna", "post_id": 1}
+    sources = [
+        _rule("2027 EF 5.5", "2027", "ef-5-5"),
+        qna,
+        _rule("2027 EF 5.5", "2027", "ef-5-5"),
+        _rule("2027 T 3.7", "2027", "t-3-7"),
+        # 재순위가 남긴 2026 조각은 정비·충전 조항이다.  기준 절과 가까운 축전지 박스 절로 바뀐다.
+        _rule("2026 제67조", "2026", "s67"),
+    ]
+
+    expanded = chat._expand_rule_sections(sources)
+
+    assert [s["post_id"] for s in expanded] == ["ef-5-5", 1, "t-3-7", "s65"]
+    assert expanded[0]["content"] == "[2027] EF 5.5\nEF 5.5.1 섀시 내부\nEF 5.5.5 강철 1.25 mm"
+    assert expanded[3]["content"] == "[제65조]\n① 프레임 내부\n⑤ 철판 2mm"
+    assert expanded[2]["content"] == "2027 T 3.7 본문"
+    assert expanded[1] is qna
+    # 짝은 기준 조각 하나가 아니라 기준 절 전체로 찾는다.
+    assert encoder.texts == ["[2027] EF 5.5\nEF 5.5.1 섀시 내부\nEF 5.5.5 강철 1.25 mm"]
+    assert searched == ["rules-2026"]
+
+
+def test_rule_change_keeps_the_reranked_section_when_the_counterpart_search_fails(monkeypatch):
+    monkeypatch.setattr(chat, "_qdrant", _SectionQdrant({"ef-5-5": ["EF 5.5.1"], "s67": ["제67조 ①"]}))
+    monkeypatch.setattr(chat, "_model", _FakeEncoder())
+
+    def failing_search(*_args, **_kwargs):
+        raise RuntimeError("qdrant down")
+
+    monkeypatch.setattr(chat, "_search_collection", failing_search)
+    sources = [_rule("2027 EF 5.5", "2027", "ef-5-5"), _rule("2026 제67조", "2026", "s67")]
+
+    expanded = chat._expand_rule_sections(sources)
+
+    assert [s["content"] for s in expanded] == ["EF 5.5.1", "제67조 ①"]
+
+
+def test_rule_change_anchor_is_the_section_with_the_most_rerank_score(monkeypatch):
+    monkeypatch.setattr(chat, "_qdrant", _SectionQdrant({
+        "cf-5-2": ["CF 5.2.1 HSC"], "ef-5-5": ["EF 5.5.1 TSAC", "EF 5.5.7 부착"], "s65": ["제65조 ①"],
+    }))
+    encoder = _FakeEncoder()
+    monkeypatch.setattr(chat, "_model", encoder)
+    monkeypatch.setattr(
+        chat, "_search_collection",
+        lambda *_args: [_rule("2026 제65조", "2026", "s65", collection="rules-2026")],
+    )
+    sources = [
+        {**_rule("2027 CF 5.2", "2027", "cf-5-2"), "rerank_score": 8.0},
+        {**_rule("2027 EF 5.5", "2027", "ef-5-5"), "rerank_score": 8.0},
+        {**_rule("2027 EF 5.5", "2027", "ef-5-5"), "rerank_score": 8.0},
+        {**_rule("2026 제28조", "2026", "s28"), "rerank_score": 2.0},
+    ]
+
+    expanded = chat._expand_rule_sections(sources)
+
+    # 조각 하나의 순위는 CF 5.2 가 앞서지만 점수를 합치면 EF 5.5 가 기준이다.
+    assert encoder.texts == ["EF 5.5.1 TSAC\nEF 5.5.7 부착"]
+    assert [s["post_id"] for s in expanded] == ["cf-5-2", "ef-5-5", "s65"]
+    assert expanded[0]["content"] == "2027 CF 5.2 본문"
+
+
+def test_rule_sections_are_not_expanded_for_a_single_year(monkeypatch):
+    qdrant = _SectionQdrant({})
+    monkeypatch.setattr(chat, "_qdrant", qdrant)
+    sources = [_rule("2027 EF 5.5", "2027", "ef-5-5"), _rule("2027 EF 5.2", "2027", "ef-5-2")]
+
+    assert chat._expand_rule_sections(sources) == sources
+    assert qdrant.calls == []
+
+
+def test_rule_change_prompt_asks_for_a_clause_by_clause_comparison():
+    sources = [_rule("2027 EF 5.5", "2027", "ef-5-5"), _rule("2026 제65조", "2026", "s65")]
+
+    prompt = chat._build_prompt("2027년에 축전지 박스 규정 달라진 점", sources)
+    plain = chat._build_prompt("축전지 박스 규정", sources)
+
+    assert "연도에 따라 달라진 점을 묻는 질문" in prompt
+    assert "연도에 따라 달라진 점을 묻는 질문" not in plain
+
+
 def test_rerouted_model_is_detected():
     assert chat._is_rerouted("gemini-3.7-flash", "models/gemini-3.8-flash") is True
     assert chat._is_rerouted("gemini-3.8-flash", "gemini-3.8-flash-001") is False

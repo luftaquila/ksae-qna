@@ -50,7 +50,7 @@ _anthropic: anthropic.AsyncAnthropic | None = None
 _model_enabled: dict[str, bool] = {}
 _model_health: dict[str, dict[str, Any]] = {}
 
-PROMPT_VERSION = "2026-12-quality-v4"
+PROMPT_VERSION = "2026-12-quality-v5"
 # 폴백은 Gemini 안에서만 한다.  Pro 는 이 키에서 무료 티어 한도가 0 이라(429
 # RESOURCE_EXHAUSTED, limit: 0) 체인에 넣지 않는다.
 #
@@ -87,6 +87,9 @@ RERANK_THINKING_LEVEL = "low"
 # 매기면 근거가 0개가 되므로 상위 RERANK_MIN_KEEP 개는 남긴다.
 RERANK_MIN_SCORE = 3
 RERANK_MIN_KEEP = 3
+# 연도 간 규정 변경 질문은 연도마다 가장 관련 있는 절을 통째로 근거에 넣는다.  규정 컬렉션의
+# 절 하나는 많아야 11조각이었다(2026-12-12).  이보다 긴 절은 뒤가 잘린다.
+RULE_SECTION_MAX_CHUNKS = 16
 
 # 시간 상한.  SDK 는 timeout 기본값이 없고 retry_options 가 없으면 재시도도 하지 않아서,
 # 503 대신 응답이 멈추면 한 요청이 20분 넘게 붙잡혀 있었다.  asyncio 쪽 상한은 HTTP
@@ -1076,6 +1079,8 @@ def _search_collection(
             hit_item["competition"] = payload["competition"]
         if payload.get("document_type"):
             hit_item["document_type"] = payload["document_type"]
+        if payload.get("year"):
+            hit_item["year"] = str(payload["year"])
         if payload.get("document_type_label"):
             hit_item["document_type_label"] = payload["document_type_label"]
         if payload.get("category"):
@@ -1280,6 +1285,23 @@ def search(
     return hits[:limit]
 
 
+_RULE_CHANGE_WORD_RE = re.compile(r"달라지|달라진|달라졌|바뀌|바뀐|변경|개정|신설|새로\s*생|추가된|삭제된|없어진")
+_RULE_CHANGE_WHEN_RE = re.compile(r"20\d{2}|작년|올해|내년|전년|이전\s*규정|예전\s*규정|새\s*규정")
+_RULE_DIFF_WORD_RE = re.compile(r"차이|비교|다른\s*점")
+
+
+def _asks_rule_change(query: str) -> bool:
+    """True when the question asks how the rules changed between years.
+
+    "2027년에 달라진 규정" or "작년이랑 바뀐 점" count; "포뮬러와 바하 규정 차이"
+    compares competitions, not years, and does not.
+    """
+    text = query or ""
+    if _RULE_CHANGE_WORD_RE.search(text) and _RULE_CHANGE_WHEN_RE.search(text):
+        return True
+    return len(set(re.findall(r"20\d{2}", text))) >= 2 and bool(_RULE_DIFF_WORD_RE.search(text))
+
+
 def _question_needs_clarification(query: str) -> bool:
     normalized = re.sub(r"\s+", " ", query.strip())
     if len(normalized) < 4:
@@ -1327,6 +1349,16 @@ def _build_prompt(
         prompt += (
             "(서로 다른 종목의 자료가 검색되었습니다. 이를 하나의 규정처럼 합치지 말고 "
             "종목별 공통점과 차이를 명시하세요. 허용 여부가 달라지면 먼저 종목을 확인하세요.)\n"
+        )
+    if _asks_rule_change(query) or (search_query and _asks_rule_change(search_query)):
+        prompt += (
+            "(규정이 연도에 따라 달라진 점을 묻는 질문입니다. 연도별 규정 문서에서 같은 사항을 다루는 "
+            "조항끼리 대조해 새로 생긴 것, 수치·조건이 바뀐 것, 없어진 것을 나눠 쓰고, 항목마다 두 연도의 "
+            "조항 번호를 함께 적으세요. 조항 번호·표현·문서 체계만 바뀐 것은 내용 변경과 구분하세요. "
+            "`[2028년 도입]`처럼 뒤 연도부터 시행되는 예고 조항은 그 연도의 변경과 따로 적으세요. "
+            "한쪽 연도의 문서에만 있는 내용은 다른 연도의 다른 조항에 있을 수 있으니 '없어졌다', "
+            "'새로 생겼다'고 단정하지 말고 비교한 조항에는 없다고 쓰세요. 비교할 연도의 규정 문서가 "
+            "검색되지 않았으면 비교할 수 없다고 밝히세요.)\n"
         )
     if _question_needs_clarification(query):
         prompt += "(질문이 불완전합니다. 추측해서 길게 답하지 말고 가장 중요한 확인 질문 하나만 하세요.)\n"
@@ -2109,6 +2141,149 @@ def _balance_candidate_pool(sources: list[dict], limit: int) -> list[dict]:
     return selected
 
 
+def _with_each_rule_year(scored: list[dict], kept: list[dict], limit: int) -> list[dict]:
+    """Keep the best-scored rule hit of every year among the candidates.
+
+    A question about what changed in 2027 does not ask about 2026, so the
+    reranker scored every 2026 clause below the floor and the answer had
+    nothing to compare against.  ``scored`` is in rerank order.
+    """
+    present = {item.get("year") for item in kept if _candidate_source_group(item) == "rules"}
+    extra: list[dict] = []
+    for item in scored:
+        year = item.get("year")
+        if _candidate_source_group(item) != "rules" or not year or year in present:
+            continue
+        extra.append(item)
+        present.add(year)
+    if not extra:
+        return kept
+    return kept[: max(0, limit - len(extra))] + extra
+
+
+def _join_section_chunks(contents: list[str]) -> str:
+    """Join the chunks of one section, dropping the heading lines each chunk repeats."""
+    if not contents:
+        return ""
+    head = contents[0].splitlines()
+    parts = [contents[0]]
+    for content in contents[1:]:
+        lines = content.splitlines()
+        repeated = 0
+        while repeated < min(len(lines), len(head)) and lines[repeated] == head[repeated]:
+            repeated += 1
+        parts.append("\n".join(lines[repeated:]))
+    return "\n".join(part for part in parts if part)
+
+
+def _rule_section(source: dict) -> str:
+    """The whole section ``source`` belongs to, its chunks joined in order."""
+    collection = COLLECTIONS.get(source["collection"], source["collection"])
+    points = _qdrant.retrieve(
+        collection_name=collection,
+        ids=[point_id(source["post_id"], index) for index in range(RULE_SECTION_MAX_CHUNKS)],
+        with_payload=["chunk_index", "content"],
+        with_vectors=False,
+    )
+    payloads = sorted((point.payload or {} for point in points), key=lambda item: item.get("chunk_index", 0))
+    if len(payloads) >= RULE_SECTION_MAX_CHUNKS:
+        logger.warning("Rule section %s may be cut at %d chunks", source["post_id"], RULE_SECTION_MAX_CHUNKS)
+    return _join_section_chunks([str(item.get("content") or "") for item in payloads])
+
+
+def _rule_counterpart(anchor_section: str, year: str, collections: list[str]) -> dict | None:
+    """The chunk of ``year`` closest to the anchor's whole section.
+
+    The question names what changed, not what the earlier rule said, so the
+    reranker's pick of the earlier year wavered between runs (2026 제65조 축전지
+    박스 one time, 제67조 정비 및 충전 the next).  The same subject a year apart
+    reads alike, but one chunk is not enough: the first chunk of 2027 EF 5.5
+    found 2026 제46조 구성요소, while the whole section finds 제65조.
+    """
+    vector = _model.encode(anchor_section).tolist()
+    best: dict | None = None
+    for collection in collections:
+        for hit in _search_collection(vector, collection, 1, 0.0, None):
+            if hit.get("year") == year and hit.get("post_id") is not None:
+                if best is None or hit["score"] > best["score"]:
+                    best = hit
+    return best
+
+
+def _expand_rule_sections(sources: list[dict]) -> list[dict]:
+    """Put the same section of every rule year into the evidence, whole.
+
+    Only for a question about changes between years, and only when the
+    sources hold rules of two or more years.  The anchor is the rule section
+    whose hits add up to the highest rerank score: one chunk's rank is not
+    enough, since Flash-Lite gave 2027 CF 5.2 하이브리드 저장 컨테이너 the same 8
+    as each of two EF 5.5 축전지 chunks for a question about 축전지 박스.  Every
+    other year is represented by its section closest to the anchor's section
+    (``_rule_counterpart``), searched in the collections that year's hits
+    came from.  The same section of two years does not fit in a handful
+    of chunks (2026 제65조 is 7, 2027 EF 5.5 is 8), and with part of each the
+    answer would call a clause that was merely not retrieved new or removed.
+    The anchor section takes the place of its first chunk, another year's
+    section that of the year's first rule hit; other chunks of an expanded
+    section are dropped.
+    """
+    rules = [
+        source
+        for source in sources
+        if _candidate_source_group(source) == "rules" and source.get("year") and source.get("post_id") is not None
+    ]
+    firsts: dict[str, dict] = {}
+    weights: dict[tuple, float] = {}
+    for source in rules:
+        firsts.setdefault(source["year"], source)
+        key = (source.get("collection"), source["post_id"])
+        weights[key] = weights.get(key, 0.0) + float(source.get("rerank_score", 1.0))
+    if len(firsts) < 2:
+        return sources
+
+    # max() keeps the first of equal weights, i.e. the better-ranked section.
+    anchor_key = max(weights, key=lambda key: weights[key])
+    anchor = next(source for source in rules if (source.get("collection"), source["post_id"]) == anchor_key)
+    try:
+        anchor_section = _rule_section(anchor)
+    except Exception as exc:
+        logger.warning("Fetching rule section %s failed: %s", anchor["post_id"], exc)
+        return sources
+    if not anchor_section:
+        return sources
+
+    replace = {id(anchor): {**anchor, "content": anchor_section, "section_expanded": True}}
+    for year, first in firsts.items():
+        if year == anchor["year"]:
+            continue
+        collections = sorted({
+            COLLECTIONS.get(source["collection"], source["collection"])
+            for source in sources
+            if _candidate_source_group(source) == "rules" and source.get("year") == year
+        })
+        try:
+            target = _rule_counterpart(anchor_section, year, collections) or first
+            content = _rule_section(target)
+        except Exception as exc:
+            logger.warning("Finding the %s counterpart of %s failed: %s", year, anchor["post_id"], exc)
+            target, content = first, ""
+            try:
+                content = _rule_section(first)
+            except Exception as exc2:
+                logger.warning("Fetching rule section %s failed: %s", first["post_id"], exc2)
+        if content:
+            replace[id(first)] = {**target, "content": content, "section_expanded": True}
+
+    expanded_keys = {(item.get("collection"), item.get("post_id")) for item in replace.values()}
+    expanded: list[dict] = []
+    for source in sources:
+        if id(source) in replace:
+            expanded.append(replace[id(source)])
+        elif (source.get("collection"), source.get("post_id")) not in expanded_keys:
+            expanded.append(source)
+    return expanded
+
+
 async def _rerank_results(
     query: str,
     sources: list[dict],
@@ -2122,10 +2297,13 @@ async def _rerank_results(
     not say what is being asked about.
 
     On any failure the vector order is kept.  A successful rerank marks every
-    returned item with ``rerank_score``.
+    returned item with ``rerank_score``.  For a question about changes
+    between years the reranker is told that the other year's clauses are
+    evidence too, and each year keeps its best hit.
     """
     if not sources or len(sources) <= 1:
         return sources[:limit]
+    compare_rule_years = _asks_rule_change(query) or bool(search_query and _asks_rule_change(search_query))
 
     docs = []
     for i, s in enumerate(sources):
@@ -2136,10 +2314,16 @@ async def _rerank_results(
     if search_query and search_query != query:
         question += f"\n(대화 맥락을 반영한 검색어: {search_query})"
 
+    year_rule = (
+        "이 질문은 규정이 연도에 따라 어떻게 달라졌는지 묻습니다. 같은 사항을 다루는 다른 연도의 규정 조항도 "
+        "비교에 꼭 필요하므로, 질문에 적힌 연도의 문서가 아니어도 같은 사항이면 높게 평가하세요.\n"
+        if compare_rule_years
+        else ""
+    )
     prompt = f"""다음 검색 결과가 사용자의 질문에 직접 답하는 정도를 0-10점으로 평가하세요.
 문서 종류나 명목상 권위는 점수에 반영하지 마세요. 단어만 겹치고 종목·부품·조건이 다르면 낮게 평가하세요.
 AARK의 `미해결` 또는 `답변 없음` 자료가 질문을 반복할 뿐 직접 답하지 않으면 낮게 평가하세요.
-JSON 배열로만 응답하세요: [{{"index": 0, "score": 8}}, ...]
+{year_rule}JSON 배열로만 응답하세요: [{{"index": 0, "score": 8}}, ...]
 
 {question}
 
@@ -2185,7 +2369,10 @@ JSON 배열로만 응답하세요: [{{"index": 0, "score": 8}}, ...]
         # 재순위 모델이 전부를 낮게 매기면 근거가 0개가 된다.  관련 없는 문서는 인용하지
         # 말라는 규칙이 프롬프트에 있으므로, 비워 두는 것보다 상위 몇 개를 남기는 편이 안전하다.
         kept = scored[: min(RERANK_MIN_KEEP, len(scored))]
-    return kept[:limit]
+    kept = kept[:limit]
+    if compare_rule_years:
+        kept = _with_each_rule_year(scored, kept, limit)
+    return kept
 
 
 async def search_and_stream(
@@ -2323,6 +2510,8 @@ async def search_and_stream(
     rerank_started = time.monotonic()
     candidate_count = len(sources)
     sources = await _rerank_results(query, sources, limit, search_query if rewritten else None)
+    if _asks_rule_change(query) or (rewritten and _asks_rule_change(search_query)):
+        sources = await loop.run_in_executor(None, _expand_rule_sections, sources)
     rerank_ms = round((time.monotonic() - rerank_started) * 1000)
     # 후보가 0~1개면 재순위를 부르지 않는다.  실패(false)와 구분해 null 로 둔다.
     reranked = any("rerank_score" in source for source in sources) if candidate_count > 1 else None
