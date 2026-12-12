@@ -102,6 +102,18 @@ RERANK_MIN_KEEP = 3
 # 연도 간 규정 변경 질문은 연도마다 가장 관련 있는 절을 통째로 근거에 넣는다.  규정 컬렉션의
 # 절 하나는 많아야 11조각이었다(2026-12-12).  이보다 긴 절은 뒤가 잘린다.
 RULE_SECTION_MAX_CHUNKS = 16
+# 그 절이 속한 장 전체를 넣는다.  절 하나만 넣으면 같은 장의 다른 절에 있는 조항(2026 제64조의
+# AIR 분리, 2027 EF 5.3.3 의 15분)을 보지 못하고 새로 생겼다고 하거나 놓쳤다.  장은 가장 큰
+# 것이 2027 T 3 약 9,400토큰, 2026 제10장 약 7,500토큰이다(2026-12-12).  이보다 조각이 많은 장은
+# 절만 넣는다.
+RULE_CHAPTER_MAX_CHUNKS = 48
+# 장 밖으로 옮겨진 조항.  한 연도 장의 조각마다 다른 연도의 장 밖에서 가장 가까운 조각을 찾아
+# 이 유사도 이상만 넣는다.  2026 제68조 에너지 미터 → 2027 EF 4.6 이 0.82, 제67조 충전 → EF 7.1 이
+# 0.75, 2027 EF 5.7 초기 충전 → 2026 제52조가 0.80 이었고 관계없는 짝은 0.73 이하였다
+# (2026-12-12).  조각 하나에 조항이 여럿이라 조항 하나만 옮겨진 경우는 못 찾는다: 2026 제65조 ⑩
+# 40g 기준 → 2027 T 3.3.1 의 짝은 T 9.2.1(0.67)이었다.
+RULE_MOVED_MIN_SCORE = 0.75
+RULE_MOVED_MAX_CHUNKS = 4
 
 # 시간 상한.  SDK 는 timeout 기본값이 없고 retry_options 가 없으면 재시도도 하지 않아서,
 # 503 대신 응답이 멈추면 한 요청이 20분 넘게 붙잡혀 있었다.  asyncio 쪽 상한은 HTTP
@@ -1403,6 +1415,7 @@ def _build_prompt(
             "조항끼리 대조해 새로 생긴 것, 수치·조건이 바뀐 것, 없어진 것을 나눠 쓰고, 항목마다 두 연도의 "
             "조항 번호를 함께 적으세요. 조항 번호·표현·문서 체계만 바뀐 것은 내용 변경과 구분하세요. "
             "`[2028년 도입]`처럼 뒤 연도부터 시행되는 예고 조항은 그 연도의 변경과 따로 적으세요. "
+            "근거에는 관련 장 전체가 들어 있으니 질문이 묻는 사항에 해당하는 조항만 비교하세요. "
             "한쪽 연도의 문서에만 있는 내용은 다른 연도의 다른 조항에 있을 수 있으니 '없어졌다', "
             "'새로 생겼다'고 단정하지 말고 비교한 조항에는 없다고 쓰세요. 비교할 연도의 규정 문서가 "
             "검색되지 않았으면 비교할 수 없다고 밝히세요.)\n"
@@ -2258,8 +2271,92 @@ def _rule_counterpart(anchor_section: str, year: str, collections: list[str]) ->
     return best
 
 
-def _expand_rule_sections(sources: list[dict]) -> list[dict]:
-    """Put the same section of every rule year into the evidence, whole.
+def _natural_key(value: Any) -> list[tuple[int, Any]]:
+    """Sort key that puts EF 5.10 after EF 5.9 and 제9조 before 제10조."""
+    return [(0, int(part)) if part.isdigit() else (1, part) for part in re.split(r"(\d+)", str(value or ""))]
+
+
+def _rule_chapter(collection_key: str, chapter: str) -> list | None:
+    """Every chunk of ``chapter`` in a rule collection, with its vector.
+
+    None when the chapter has more than RULE_CHAPTER_MAX_CHUNKS chunks.
+    """
+    collection = COLLECTIONS.get(collection_key, collection_key)
+    in_chapter = models.Filter(must=[models.FieldCondition(key="chapter", match=models.MatchValue(value=chapter))])
+    points: list = []
+    offset = None
+    while True:
+        batch, offset = _qdrant.scroll(
+            collection_name=collection,
+            scroll_filter=in_chapter,
+            limit=RULE_CHAPTER_MAX_CHUNKS + 1,
+            offset=offset,
+            with_payload=["id", "section_num", "chunk_index", "content"],
+            with_vectors=True,
+        )
+        points.extend(batch)
+        if len(points) > RULE_CHAPTER_MAX_CHUNKS:
+            logger.warning("Rule chapter %s has more than %d chunks", chapter, RULE_CHAPTER_MAX_CHUNKS)
+            return None
+        if offset is None:
+            return points
+
+
+def _chapter_text(points: list) -> str:
+    """The chapter's sections in rulebook order, each joined from its chunks."""
+    sections: dict[Any, list[dict]] = {}
+    for point in points:
+        payload = point.payload or {}
+        sections.setdefault(payload.get("id"), []).append(payload)
+    ordered = sorted(
+        sections.values(),
+        key=lambda chunks: (_natural_key(chunks[0].get("section_num")), _natural_key(chunks[0].get("id"))),
+    )
+    return "\n\n".join(
+        _join_section_chunks([
+            str(chunk.get("content") or "")
+            for chunk in sorted(chunks, key=lambda item: item.get("chunk_index", 0))
+        ])
+        for chunks in ordered
+    )
+
+
+def _point_vector(point) -> list[float] | None:
+    vector = point.vector
+    if isinstance(vector, dict):
+        vector = vector.get("dense")
+    return vector
+
+
+def _moved_rule_chunks(points: list, chapter: str, collections: list[str]) -> list[dict]:
+    """Chunks outside ``chapter`` of another year that closely match a chunk of ``points``.
+
+    ``points`` is one year's chapter; ``chapter`` and ``collections`` are the
+    other year's.  A clause that moved to another chapter would otherwise be
+    reported as removed.
+    """
+    outside = models.Filter(must_not=[models.FieldCondition(key="chapter", match=models.MatchValue(value=chapter))])
+    jobs = [
+        (vector, collection)
+        for vector in (_point_vector(point) for point in points)
+        if vector is not None
+        for collection in collections
+    ]
+    if not jobs:
+        return []
+    with ThreadPoolExecutor(max_workers=min(8, len(jobs))) as executor:
+        results = list(executor.map(lambda job: _search_collection(job[0], job[1], 1, RULE_MOVED_MIN_SCORE, outside), jobs))
+    best: dict[tuple, dict] = {}
+    for hits in results:
+        for hit in hits:
+            key = (hit.get("collection"), hit.get("post_id"), hit.get("content"))
+            if hit.get("score", 0) >= RULE_MOVED_MIN_SCORE and (key not in best or hit["score"] > best[key]["score"]):
+                best[key] = hit
+    return sorted(best.values(), key=lambda hit: hit["score"], reverse=True)[:RULE_MOVED_MAX_CHUNKS]
+
+
+def _expand_rule_chapters(sources: list[dict]) -> list[dict]:
+    """Put the same chapter of every rule year into the evidence, whole.
 
     Only for a question about changes between years, and only when the
     sources hold rules of two or more years.  The anchor is the rule section
@@ -2268,12 +2365,16 @@ def _expand_rule_sections(sources: list[dict]) -> list[dict]:
     as each of two EF 5.5 축전지 chunks for a question about 축전지 박스.  Every
     other year is represented by its section closest to the anchor's section
     (``_rule_counterpart``), searched in the collections that year's hits
-    came from.  The same section of two years does not fit in a handful
-    of chunks (2026 제65조 is 7, 2027 EF 5.5 is 8), and with part of each the
-    answer would call a clause that was merely not retrieved new or removed.
-    The anchor section takes the place of its first chunk, another year's
-    section that of the year's first rule hit; other chunks of an expanded
-    section are dropped.
+    came from.  Each year then contributes the whole chapter of its section;
+    a section whose chapter is unknown, too long or not fetched contributes
+    itself.  With only part of the evidence the answer called a clause that
+    was merely not retrieved new or removed.  Chunks of another chapter of
+    the other year that closely match a chunk of a year's chapter are added
+    too (``_moved_rule_chunks``).
+
+    The anchor year's evidence takes the place of the anchor's first chunk,
+    another year's that of the year's first rule hit; other chunks of an
+    expanded chapter or section are dropped.
     """
     rules = [
         source
@@ -2300,35 +2401,84 @@ def _expand_rule_sections(sources: list[dict]) -> list[dict]:
     if not anchor_section:
         return sources
 
-    replace = {id(anchor): {**anchor, "content": anchor_section, "section_expanded": True}}
-    for year, first in firsts.items():
-        if year == anchor["year"]:
-            continue
-        collections = sorted({
+    year_collections = {
+        year: sorted({
             COLLECTIONS.get(source["collection"], source["collection"])
             for source in sources
             if _candidate_source_group(source) == "rules" and source.get("year") == year
         })
+        for year in firsts
+    }
+    picks: dict[str, tuple[dict, dict]] = {anchor["year"]: (anchor, anchor)}
+    for year, first in firsts.items():
+        if year == anchor["year"]:
+            continue
         try:
-            target = _rule_counterpart(anchor_section, year, collections) or first
-            content = _rule_section(target)
+            target = _rule_counterpart(anchor_section, year, year_collections[year]) or first
         except Exception as exc:
             logger.warning("Finding the %s counterpart of %s failed: %s", year, anchor["post_id"], exc)
-            target, content = first, ""
-            try:
-                content = _rule_section(first)
-            except Exception as exc2:
-                logger.warning("Fetching rule section %s failed: %s", first["post_id"], exc2)
-        if content:
-            replace[id(first)] = {**target, "content": content, "section_expanded": True}
+            target = first
+        picks[year] = (first, target)
 
-    expanded_keys = {(item.get("collection"), item.get("post_id")) for item in replace.values()}
+    # year -> (the source it replaces, the source it is, its content, its chapter, the chapter's points)
+    evidence: dict[str, tuple[dict, dict, str, str | None, list | None]] = {}
+    for year, (slot, target) in picks.items():
+        chapter = target.get("chapter")
+        points = None
+        if chapter:
+            try:
+                points = _rule_chapter(target["collection"], chapter)
+            except Exception as exc:
+                logger.warning("Fetching rule chapter %s failed: %s", chapter, exc)
+        if points:
+            content = _chapter_text(points)
+        else:
+            chapter = None
+            try:
+                content = anchor_section if target is anchor else _rule_section(target)
+            except Exception as exc:
+                logger.warning("Fetching rule section %s failed: %s", target["post_id"], exc)
+                content = ""
+        if content:
+            evidence[year] = (slot, target, content, chapter, points)
+
+    moved: list[dict] = []
+    for year, (_slot, _target, _content, chapter, points) in evidence.items():
+        if not points:
+            continue
+        for other, (_s, other_target, _c, other_chapter, other_points) in evidence.items():
+            if other == year or not other_chapter or not other_points:
+                continue
+            try:
+                moved.extend(_moved_rule_chunks(points, other_chapter, year_collections[other]))
+            except Exception as exc:
+                logger.warning("Searching %s for clauses moved out of %s failed: %s", other, chapter, exc)
+
+    replace = {
+        id(slot): {**target, "content": content, "section_expanded": True, "chapter_expanded": bool(chapter)}
+        for slot, target, content, chapter, _points in evidence.values()
+    }
+    chapters = {(target.get("collection"), chapter) for _s, target, _c, chapter, _p in evidence.values() if chapter}
+    sections = {(target.get("collection"), target.get("post_id")) for _s, target, _c, chapter, _p in evidence.values()}
+
+    def covered(source: dict) -> bool:
+        return (source.get("collection"), source.get("chapter")) in chapters or (
+            source.get("collection"),
+            source.get("post_id"),
+        ) in sections
+
     expanded: list[dict] = []
     for source in sources:
         if id(source) in replace:
             expanded.append(replace[id(source)])
-        elif (source.get("collection"), source.get("post_id")) not in expanded_keys:
+        elif not covered(source):
             expanded.append(source)
+    seen = {(source.get("collection"), source.get("post_id"), source.get("content")) for source in expanded}
+    for hit in moved:
+        key = (hit.get("collection"), hit.get("post_id"), hit.get("content"))
+        if key not in seen and not covered(hit):
+            expanded.append(hit)
+            seen.add(key)
     return expanded
 
 
@@ -2567,7 +2717,7 @@ async def search_and_stream(
         query, sources, limit, search_query if rewritten else None, compare_rule_years=compare_rule_years
     )
     if compare_rule_years:
-        sources = await loop.run_in_executor(None, _expand_rule_sections, sources)
+        sources = await loop.run_in_executor(None, _expand_rule_chapters, sources)
     rerank_ms = round((time.monotonic() - rerank_started) * 1000)
     # 후보가 0~1개면 재순위를 부르지 않는다.  실패(false)와 구분해 null 로 둔다.
     reranked = any("rerank_score" in source for source in sources) if candidate_count > 1 else None

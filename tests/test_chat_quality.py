@@ -962,7 +962,7 @@ def _year_stream(monkeypatch, hits, verdict):
     monkeypatch.setattr(chat, "_rewrite_query", no_rewrite)
     monkeypatch.setattr(chat, "_judge_rule_change", judge)
     monkeypatch.setattr(chat, "_rerank_results", capture_rerank)
-    monkeypatch.setattr(chat, "_expand_rule_sections", expand)
+    monkeypatch.setattr(chat, "_expand_rule_chapters", expand)
     monkeypatch.setattr(chat, "_stream_gemini", fake_stream)
     monkeypatch.setattr(
         chat, "search_with_metadata", lambda *_a, **_k: (list(hits), {"status": "ok", "failed_collections": {}})
@@ -1113,7 +1113,7 @@ def test_rule_change_expands_the_anchor_and_its_counterpart_in_the_other_year(mo
         _rule("2026 제67조", "2026", "s67"),
     ]
 
-    expanded = chat._expand_rule_sections(sources)
+    expanded = chat._expand_rule_chapters(sources)
 
     assert [s["post_id"] for s in expanded] == ["ef-5-5", 1, "t-3-7", "s65"]
     assert expanded[0]["content"] == "[2027] EF 5.5\nEF 5.5.1 섀시 내부\nEF 5.5.5 강철 1.25 mm"
@@ -1135,7 +1135,7 @@ def test_rule_change_keeps_the_reranked_section_when_the_counterpart_search_fail
     monkeypatch.setattr(chat, "_search_collection", failing_search)
     sources = [_rule("2027 EF 5.5", "2027", "ef-5-5"), _rule("2026 제67조", "2026", "s67")]
 
-    expanded = chat._expand_rule_sections(sources)
+    expanded = chat._expand_rule_chapters(sources)
 
     assert [s["content"] for s in expanded] == ["EF 5.5.1", "제67조 ①"]
 
@@ -1157,7 +1157,7 @@ def test_rule_change_anchor_is_the_section_with_the_most_rerank_score(monkeypatc
         {**_rule("2026 제28조", "2026", "s28"), "rerank_score": 2.0},
     ]
 
-    expanded = chat._expand_rule_sections(sources)
+    expanded = chat._expand_rule_chapters(sources)
 
     # 조각 하나의 순위는 CF 5.2 가 앞서지만 점수를 합치면 EF 5.5 가 기준이다.
     assert encoder.texts == ["EF 5.5.1 TSAC\nEF 5.5.7 부착"]
@@ -1170,8 +1170,117 @@ def test_rule_sections_are_not_expanded_for_a_single_year(monkeypatch):
     monkeypatch.setattr(chat, "_qdrant", qdrant)
     sources = [_rule("2027 EF 5.5", "2027", "ef-5-5"), _rule("2027 EF 5.2", "2027", "ef-5-2")]
 
-    assert chat._expand_rule_sections(sources) == sources
+    assert chat._expand_rule_chapters(sources) == sources
     assert qdrant.calls == []
+
+
+class _ChapterQdrant(_SectionQdrant):
+    def __init__(self, sections, chapters):
+        super().__init__(sections)
+        self.chapters = chapters
+        self.scrolls = []
+
+    def scroll(self, collection_name, scroll_filter, limit, offset, with_payload, with_vectors):
+        chapter = scroll_filter.must[0].match.value
+        self.scrolls.append((collection_name, chapter))
+        # 순서를 뒤집어 돌려줘도 절 번호, 조각 번호 순서로 합쳐야 한다.
+        payloads = self.chapters.get((collection_name, chapter), [])
+        return [SimpleNamespace(payload=payload, vector=[0.1, 0.2]) for payload in reversed(payloads)], None
+
+
+def _in(chapter, rule):
+    return {**rule, "chapter": chapter}
+
+
+def _chapter_chunk(post_id, section_num, index, content):
+    return {"id": post_id, "section_num": section_num, "chunk_index": index, "content": content}
+
+
+def test_rule_change_puts_the_whole_chapter_of_each_year_and_moved_clauses(monkeypatch):
+    qdrant = _ChapterQdrant(
+        {"ef-5-5": ["[EF 5] > EF 5.5\nEF 5.5.1", "[EF 5] > EF 5.5\nEF 5.5.5"]},
+        {
+            ("rules-2027", "EF 5"): [
+                _chapter_chunk("ef-5-10", "EF 5.10", 0, "[EF 5] > EF 5.10\nEF 5.10.1"),
+                _chapter_chunk("ef-5-5", "EF 5.5", 1, "[EF 5] > EF 5.5\nEF 5.5.5"),
+                _chapter_chunk("ef-5-5", "EF 5.5", 0, "[EF 5] > EF 5.5\nEF 5.5.1"),
+                _chapter_chunk("ef-5-3", "EF 5.3", 0, "[EF 5] > EF 5.3\nEF 5.3.3 15분"),
+            ],
+            ("rules-2026", "12장"): [
+                _chapter_chunk("s65", 65, 0, "[제65조]\n⑤ 철판 2mm"),
+                _chapter_chunk("s64", 64, 0, "[제64조]\n② AIR 분리"),
+            ],
+        },
+    )
+    monkeypatch.setattr(chat, "_qdrant", qdrant)
+    monkeypatch.setattr(chat, "_model", _FakeEncoder())
+    moved_searches = []
+    s52 = {**_in("10장", _rule("2026 제52조", "2026", "s52", collection="rules-2026")), "score": 0.8}
+    s46 = {**_in("10장", _rule("2026 제46조", "2026", "s46", collection="rules-2026")), "score": 0.7}
+    t33 = {**_in("T 3", _rule("2027 T 3.3", "2027", "t-3-3", collection="rules-2027")), "score": 0.9}
+
+    def fake_search(vector, col_name, limit, min_score, qf):
+        if qf is None:  # 다른 연도의 짝 찾기
+            return [{**_in("12장", _rule("2026 제65조", "2026", "s65", collection="rules-2026")), "score": 0.8}]
+        moved_searches.append((col_name, qf.must_not[0].match.value, min_score))
+        return [s52, s46] if col_name == "rules-2026" else [t33]
+
+    monkeypatch.setattr(chat, "_search_collection", fake_search)
+    qna = {"source": "Q&A", "content": "[답변] 예", "url": "", "score": 0.4, "collection": "qna", "post_id": 1}
+    sources = [
+        _in("EF 5", _rule("2027 EF 5.5", "2027", "ef-5-5", collection="rules-2027")),
+        qna,
+        _in("EF 5", _rule("2027 EF 5.3", "2027", "ef-5-3", collection="rules-2027")),
+        _in("T 3", _rule("2027 T 3.7", "2027", "t-3-7", collection="rules-2027")),
+        _in("13장", _rule("2026 제67조", "2026", "s67", collection="rules-2026")),
+    ]
+
+    expanded = chat._expand_rule_chapters(sources)
+
+    assert [s["post_id"] for s in expanded] == ["ef-5-5", 1, "t-3-7", "s65", "s52", "t-3-3"]
+    assert expanded[0]["content"] == (
+        "[EF 5] > EF 5.3\nEF 5.3.3 15분\n\n"
+        "[EF 5] > EF 5.5\nEF 5.5.1\nEF 5.5.5\n\n"
+        "[EF 5] > EF 5.10\nEF 5.10.1"
+    )
+    assert expanded[3]["content"] == "[제64조]\n② AIR 분리\n\n[제65조]\n⑤ 철판 2mm"
+    assert expanded[0]["chapter_expanded"] and expanded[3]["chapter_expanded"]
+    assert sorted(qdrant.scrolls) == [("rules-2026", "12장"), ("rules-2027", "EF 5")]
+    # 장 밖에서만, 다른 연도의 장을 빼고 찾는다.  0.75 아래(제46조)는 넣지 않는다.
+    assert {(col, chapter) for col, chapter, _ in moved_searches} == {("rules-2026", "12장"), ("rules-2027", "EF 5")}
+    assert all(min_score == chat.RULE_MOVED_MIN_SCORE for _, _, min_score in moved_searches)
+
+
+def test_a_chapter_too_long_falls_back_to_its_section(monkeypatch):
+    monkeypatch.setattr(chat, "RULE_CHAPTER_MAX_CHUNKS", 1)
+    qdrant = _ChapterQdrant(
+        {"ef-5-5": ["EF 5.5.1"], "s65": ["제65조 ⑤"]},
+        {
+            ("rules-2027", "EF 5"): [_chapter_chunk("ef-5-5", "EF 5.5", 0, "EF 5.5.1"), _chapter_chunk("ef-5-3", "EF 5.3", 0, "EF 5.3.3")],
+            ("rules-2026", "12장"): [_chapter_chunk("s65", 65, 0, "제65조 ⑤")],
+        },
+    )
+    monkeypatch.setattr(chat, "_qdrant", qdrant)
+    monkeypatch.setattr(chat, "_model", _FakeEncoder())
+    moved_searches = []
+
+    def fake_search(vector, col_name, limit, min_score, qf):
+        if qf is not None:
+            moved_searches.append(col_name)
+        return []
+
+    monkeypatch.setattr(chat, "_search_collection", fake_search)
+    sources = [
+        _in("EF 5", _rule("2027 EF 5.5", "2027", "ef-5-5", collection="rules-2027")),
+        _in("12장", _rule("2026 제65조", "2026", "s65", collection="rules-2026")),
+    ]
+
+    expanded = chat._expand_rule_chapters(sources)
+
+    assert [s["content"] for s in expanded] == ["EF 5.5.1", "제65조 ⑤"]
+    assert [s["chapter_expanded"] for s in expanded] == [False, True]
+    # 장을 통째로 넣은 연도가 하나뿐이면 옮겨진 조항은 찾지 않는다.
+    assert moved_searches == []
 
 
 def test_rule_change_prompt_asks_for_a_clause_by_clause_comparison():
