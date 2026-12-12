@@ -116,6 +116,9 @@ CHUNK_IDLE_TIMEOUT_S = 60
 ANSWER_HTTP_TIMEOUT_MS = 180_000
 REWRITE_TIMEOUT_S = 10
 RERANK_TIMEOUT_S = 25
+# 연도 비교 판단은 JSON 한 줄이라 재작성과 같은 상한·기한을 쓴다.
+RULE_CHANGE_MAX_OUTPUT_TOKENS = REWRITE_MAX_OUTPUT_TOKENS
+RULE_CHANGE_TIMEOUT_S = REWRITE_TIMEOUT_S
 
 EMBEDDING_MODEL = "BAAI/bge-m3"
 # 검색 소스 레지스트리 — 컬렉션을 추가할 때 고쳐야 하는 유일한 곳.
@@ -1306,21 +1309,43 @@ def search(
     return hits[:limit]
 
 
-_RULE_CHANGE_WORD_RE = re.compile(r"달라지|달라진|달라졌|바뀌|바뀐|변경|개정|신설|새로\s*생|추가된|삭제된|없어진")
-_RULE_CHANGE_WHEN_RE = re.compile(r"20\d{2}|작년|올해|내년|전년|이전\s*규정|예전\s*규정|새\s*규정")
-_RULE_DIFF_WORD_RE = re.compile(r"차이|비교|다른\s*점")
+def _rule_years(sources: list[dict]) -> set[str]:
+    return {
+        str(source["year"])
+        for source in sources
+        if source.get("source_type") == "rules" and source.get("year")
+    }
 
 
-def _asks_rule_change(query: str) -> bool:
-    """True when the question asks how the rules changed between years.
+async def _judge_rule_change(query: str, search_query: str | None = None) -> bool:
+    """Ask the utility model whether the question asks how the rules changed between years.
 
-    "2027년에 달라진 규정" or "작년이랑 바뀐 점" count; "포뮬러와 바하 규정 차이"
-    compares competitions, not years, and does not.
+    False when the call fails: the question is then answered the usual way.
     """
-    text = query or ""
-    if _RULE_CHANGE_WORD_RE.search(text) and _RULE_CHANGE_WHEN_RE.search(text):
-        return True
-    return len(set(re.findall(r"20\d{2}", text))) >= 2 and bool(_RULE_DIFF_WORD_RE.search(text))
+    question = f"질문: {query}"
+    if search_query and search_query != query:
+        question += f"\n(대화 맥락을 반영한 검색어: {search_query})"
+    prompt = f"""다음 질문이 대회 규정이 연도(판)에 따라 어떻게 달라졌는지, 즉 새로 생기거나 바뀌거나 없어진 내용을 묻는지 판단하세요.
+한 해의 규정 내용을 묻는 질문, 차량 설계나 부품을 바꿔도 되는지 묻는 질문, 종목끼리 규정을 비교하는 질문은 해당하지 않습니다.
+JSON으로만 답하세요: {{"compares_years": true}} 또는 {{"compares_years": false}}
+
+{question}"""
+    text = await _generate_utility(
+        "Year-comparison check",
+        prompt,
+        max_output_tokens=RULE_CHANGE_MAX_OUTPUT_TOKENS,
+        thinking_level=REWRITE_THINKING_LEVEL,
+        timeout_s=RULE_CHANGE_TIMEOUT_S,
+        response_mime_type="application/json",
+    )
+    if text is None:
+        return False
+    try:
+        answer = json.loads(text)
+    except json.JSONDecodeError as exc:
+        logger.warning("Year-comparison check returned unparsable JSON: %s", exc)
+        return False
+    return isinstance(answer, dict) and answer.get("compares_years") is True
 
 
 def _question_needs_clarification(query: str) -> bool:
@@ -1341,6 +1366,7 @@ def _build_prompt(
     sources: list[dict],
     search_query: str | None = None,
     retrieval_status: str = "ok",
+    compare_rule_years: bool = False,
 ) -> str:
     """Build the user prompt with search context."""
     if sources:
@@ -1371,7 +1397,7 @@ def _build_prompt(
             "(서로 다른 종목의 자료가 검색되었습니다. 이를 하나의 규정처럼 합치지 말고 "
             "종목별 공통점과 차이를 명시하세요. 허용 여부가 달라지면 먼저 종목을 확인하세요.)\n"
         )
-    if _asks_rule_change(query) or (search_query and _asks_rule_change(search_query)):
+    if compare_rule_years:
         prompt += (
             "(규정이 연도에 따라 달라진 점을 묻는 질문입니다. 연도별 규정 문서에서 같은 사항을 다루는 "
             "조항끼리 대조해 새로 생긴 것, 수치·조건이 바뀐 것, 없어진 것을 나눠 쓰고, 항목마다 두 연도의 "
@@ -1748,9 +1774,10 @@ async def _stream_anthropic(
     sources: list[dict],
     history: list[dict] | None = None,
     search_query: str | None = None,
+    compare_rule_years: bool = False,
 ) -> AsyncIterator[str]:
     """Stream from Anthropic and yield SSE events (token / usage)."""
-    user_prompt = _build_prompt(query, sources, search_query)
+    user_prompt = _build_prompt(query, sources, search_query, compare_rule_years=compare_rule_years)
 
     # Build messages in Anthropic format
     messages = []
@@ -2310,6 +2337,7 @@ async def _rerank_results(
     sources: list[dict],
     limit: int = 7,
     search_query: str | None = None,
+    compare_rule_years: bool = False,
 ) -> list[dict]:
     """Re-rank search results using LLM-based relevance scoring.
 
@@ -2320,11 +2348,11 @@ async def _rerank_results(
     On any failure the vector order is kept.  A successful rerank marks every
     returned item with ``rerank_score``.  For a question about changes
     between years the reranker is told that the other year's clauses are
-    evidence too, and each year keeps its best hit.
+    evidence too, and each year keeps its best hit.  The caller decides that
+    (``compare_rule_years``) with ``_judge_rule_change``.
     """
     if not sources or len(sources) <= 1:
         return sources[:limit]
-    compare_rule_years = _asks_rule_change(query) or bool(search_query and _asks_rule_change(search_query))
 
     docs = []
     for i, s in enumerate(sources):
@@ -2530,8 +2558,15 @@ async def search_and_stream(
     retrieval_ms = round((time.monotonic() - retrieval_started) * 1000)
     rerank_started = time.monotonic()
     candidate_count = len(sources)
-    sources = await _rerank_results(query, sources, limit, search_query if rewritten else None)
-    if _asks_rule_change(query) or (rewritten and _asks_rule_change(search_query)):
+    # 연도 비교인지는 Flash-Lite 가 질문을 읽고 정한다.  후보에 두 해 이상의 규정이 없으면
+    # 비교할 게 없으므로 묻지 않는다.
+    compare_rule_years = len(_rule_years(sources)) >= 2 and await _judge_rule_change(
+        query, search_query if rewritten else None
+    )
+    sources = await _rerank_results(
+        query, sources, limit, search_query if rewritten else None, compare_rule_years=compare_rule_years
+    )
+    if compare_rule_years:
         sources = await loop.run_in_executor(None, _expand_rule_sections, sources)
     rerank_ms = round((time.monotonic() - rerank_started) * 1000)
     # 후보가 0~1개면 재순위를 부르지 않는다.  실패(false)와 구분해 null 로 둔다.
@@ -2544,6 +2579,7 @@ async def search_and_stream(
         "retrieval_ms": retrieval_ms,
         "rerank_ms": rerank_ms,
         "reranked": reranked,
+        "compare_rule_years": compare_rule_years,
         "result_count": len(sources),
     }
     yield f"event: retrieval\ndata: {json.dumps(retrieval_event, ensure_ascii=False)}\n\n"
@@ -2574,6 +2610,7 @@ async def search_and_stream(
             sources,
             search_query if rewritten else None,
             retrieval_meta.get("status", "ok"),
+            compare_rule_years=compare_rule_years,
         )
         contents = []
         for msg in compressed or []:
@@ -2638,7 +2675,10 @@ async def search_and_stream(
         else:
             emitted_text = False
             should_fallback = False
-            async for event in _stream_anthropic(model, model_config, query, sources, compressed, search_query if rewritten else None):
+            async for event in _stream_anthropic(
+                model, model_config, query, sources, compressed, search_query if rewritten else None,
+                compare_rule_years=compare_rule_years,
+            ):
                 if event.startswith("event: token"):
                     emitted_text = True
                 if event.startswith("event: error") and not emitted_text and is_model_available(FALLBACK_MODEL_KEY):
@@ -2658,6 +2698,7 @@ async def search_and_stream(
                     sources,
                     search_query if rewritten else None,
                     retrieval_meta.get("status", "ok"),
+                    compare_rule_years=compare_rule_years,
                 )
                 contents = []
                 for msg in compressed or []:

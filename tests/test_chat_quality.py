@@ -559,7 +559,7 @@ def test_failure_before_the_first_token_steps_down_one_generation(monkeypatch):
     async def no_rewrite(_query, _history):
         return None
 
-    async def no_rerank(_query, sources, _limit, _search_query=None):
+    async def no_rerank(_query, sources, _limit, _search_query=None, **_kwargs):
         return sources
 
     async def fake_stream(_contents, model_key, fallback_from=None, **_kwargs):
@@ -600,7 +600,7 @@ def test_the_next_generation_is_used_directly_when_the_newest_is_unavailable(mon
     async def no_rewrite(_query, _history):
         return None
 
-    async def no_rerank(_query, sources, _limit, _search_query=None):
+    async def no_rerank(_query, sources, _limit, _search_query=None, **_kwargs):
         return sources
 
     called = []
@@ -635,7 +635,7 @@ def _routing_harness(monkeypatch, fake_stream, available=None):
     async def no_rewrite(_query, _history):
         return None
 
-    async def no_rerank(_query, sources, _limit, _search_query=None):
+    async def no_rerank(_query, sources, _limit, _search_query=None, **_kwargs):
         return sources
 
     monkeypatch.setattr(chat, "_rewrite_query", no_rewrite)
@@ -913,19 +913,98 @@ def test_rerank_failure_keeps_vector_order_without_scores(monkeypatch):
     assert not any("rerank_score" in s for s in ranked)
 
 
+def test_year_comparison_is_judged_by_the_utility_model(monkeypatch):
+    calls = []
+    _fake_gemini(monkeypatch, _fake_response('{"compares_years": true}'), calls=calls)
+
+    judged = asyncio.run(chat._judge_rule_change("축전지 박스 규정 바뀐 거 있어?", "2027 축전지 박스 규정 변경"))
+
+    assert judged is True
+    assert [call["model"] for call in calls] == ["gemini-3.5-flash-lite"]
+    assert "질문: 축전지 박스 규정 바뀐 거 있어?" in calls[0]["contents"]
+    assert "2027 축전지 박스 규정 변경" in calls[0]["contents"]
+    assert calls[0]["config"].response_mime_type == "application/json"
+
+
 @pytest.mark.parametrize(
-    ("query", "expected"),
-    [
-        ("fsk 규정에서 축전지 박스에 대해 2027년에 달라진 규정이 뭐야", True),
-        ("작년이랑 바뀐 점 알려줘", True),
-        ("2026 규정과 2027 규정 차이", True),
-        ("포뮬러와 바하 규정 차이", False),
-        ("2026 규정에서 축전지 박스 두께", False),
-        ("축전지 박스 고정 방법을 변경해도 돼?", False),
-    ],
+    "response",
+    ['{"compares_years": false}', '{"compares_years": "true"}', "true", "not json", RuntimeError("503")],
 )
-def test_rule_change_questions_are_told_apart(query, expected):
-    assert chat._asks_rule_change(query) is expected
+def test_year_comparison_is_false_unless_the_model_says_true(monkeypatch, response):
+    _fake_gemini(monkeypatch, response if isinstance(response, Exception) else _fake_response(response))
+
+    assert asyncio.run(chat._judge_rule_change("2026 대회에서 설계 변경하면 재검차 받아야 하나요?")) is False
+
+
+def _year_stream(monkeypatch, hits, verdict):
+    seen = {"judged": [], "rerank": [], "expanded": 0, "prompt": None}
+
+    async def no_rewrite(_query, _history):
+        return None
+
+    async def judge(query, search_query=None):
+        seen["judged"].append(query)
+        return verdict
+
+    async def capture_rerank(_query, sources, _limit, _search_query=None, compare_rule_years=False):
+        seen["rerank"].append(compare_rule_years)
+        return sources
+
+    def expand(sources):
+        seen["expanded"] += 1
+        return sources
+
+    async def fake_stream(contents, model_key, fallback_from=None, **_kwargs):
+        seen["prompt"] = contents[-1].parts[0].text
+        yield 'event: token\ndata: "답"\n\n'
+        yield f'event: usage\ndata: {{"resolved_model":"{model_key}"}}\n\n'
+
+    monkeypatch.setattr(chat, "_rewrite_query", no_rewrite)
+    monkeypatch.setattr(chat, "_judge_rule_change", judge)
+    monkeypatch.setattr(chat, "_rerank_results", capture_rerank)
+    monkeypatch.setattr(chat, "_expand_rule_sections", expand)
+    monkeypatch.setattr(chat, "_stream_gemini", fake_stream)
+    monkeypatch.setattr(
+        chat, "search_with_metadata", lambda *_a, **_k: (list(hits), {"status": "ok", "failed_collections": {}})
+    )
+    monkeypatch.setattr(chat, "is_model_available", lambda key: True)
+
+    async def run():
+        return [e async for e in chat.search_and_stream("2027년에 달라진 축전지 박스 규정")]
+
+    return seen, asyncio.run(run())
+
+
+def test_year_comparison_drives_rerank_expansion_and_prompt(monkeypatch):
+    hits = [_rule("2027 EF 5.5", "2027", "ef-5-5"), _rule("2026 제65조", "2026", "s65")]
+
+    seen, events = _year_stream(monkeypatch, hits, True)
+
+    assert seen["judged"] == ["2027년에 달라진 축전지 박스 규정"]
+    assert seen["rerank"] == [True]
+    assert seen["expanded"] == 1
+    assert "연도에 따라 달라진 점을 묻는 질문" in seen["prompt"]
+    assert _event(events, "retrieval")[0]["compare_rule_years"] is True
+
+
+def test_a_question_judged_not_to_compare_years_is_answered_the_usual_way(monkeypatch):
+    hits = [_rule("2027 EF 5.5", "2027", "ef-5-5"), _rule("2026 제65조", "2026", "s65")]
+
+    seen, _events = _year_stream(monkeypatch, hits, False)
+
+    assert seen["rerank"] == [False]
+    assert seen["expanded"] == 0
+    assert "연도에 따라 달라진 점을 묻는 질문" not in seen["prompt"]
+
+
+def test_year_comparison_is_not_asked_when_candidates_hold_one_year(monkeypatch):
+    hits = [_rule("2026 제65조", "2026", "s65"), _rule("2026 제64조", "2026", "s64")]
+
+    seen, _events = _year_stream(monkeypatch, hits, True)
+
+    assert seen["judged"] == []
+    assert seen["rerank"] == [False]
+    assert seen["expanded"] == 0
 
 
 def _rule(name, year, post_id, score=0.5, collection=None):
@@ -955,7 +1034,7 @@ def test_rule_change_rerank_keeps_the_other_year(monkeypatch):
     _fake_gemini(monkeypatch, _fake_response(json.dumps(scores)), calls=calls)
 
     ranked = asyncio.run(
-        chat._rerank_results("2027년에 달라진 축전지 박스 규정", sources, 3)
+        chat._rerank_results("2027년에 달라진 축전지 박스 규정", sources, 3, compare_rule_years=True)
     )
 
     # 2026 조항이 모두 하한 아래여도 재순위가 가장 높게 매긴 2026 조항 하나는 남는다.
@@ -1098,8 +1177,8 @@ def test_rule_sections_are_not_expanded_for_a_single_year(monkeypatch):
 def test_rule_change_prompt_asks_for_a_clause_by_clause_comparison():
     sources = [_rule("2027 EF 5.5", "2027", "ef-5-5"), _rule("2026 제65조", "2026", "s65")]
 
-    prompt = chat._build_prompt("2027년에 축전지 박스 규정 달라진 점", sources)
-    plain = chat._build_prompt("축전지 박스 규정", sources)
+    prompt = chat._build_prompt("2027년에 축전지 박스 규정 달라진 점", sources, compare_rule_years=True)
+    plain = chat._build_prompt("2027년에 축전지 박스 규정 달라진 점", sources)
 
     assert "연도에 따라 달라진 점을 묻는 질문" in prompt
     assert "연도에 따라 달라진 점을 묻는 질문" not in plain
@@ -1206,7 +1285,7 @@ def test_eval_can_exclude_the_source_qna_post(monkeypatch):
     async def no_rewrite(_query, _history):
         return None
 
-    async def capture_rerank(_query, sources, _limit, _search_query=None):
+    async def capture_rerank(_query, sources, _limit, _search_query=None, **_kwargs):
         seen["sources"] = sources
         return sources
 
