@@ -38,7 +38,9 @@ def test_chat_routing_and_credit_cost_are_fixed():
     # Hydrogen 은 thinking_level "minimal" 을 400 으로 거절한다.
     assert chat.MODEL_CONFIG["gemini-4-hydrogen"]["lowest_thinking_level"] == "low"
     assert chat.ROUTING_MODEL_KEYS == chat.MODEL_CHAIN
-    assert all(chat.MODEL_CONFIG[key]["thinking_level"] == "high" for key in chat.MODEL_CHAIN)
+    # Hydrogen 은 high 로 첫 글자까지 43초가 걸려 45초 기한에 닿아서 low 로 쓴다.
+    assert chat.MODEL_CONFIG["gemini-4-hydrogen"]["thinking_level"] == "low"
+    assert all(chat.MODEL_CONFIG[key]["thinking_level"] == "high" for key in chat.MODEL_CHAIN[1:])
     assert chat.CHAT_CREDIT_COST == 1
     assert all(chat.get_effective_credits(key) == 1 for key in chat.ROUTING_MODEL_KEYS)
 

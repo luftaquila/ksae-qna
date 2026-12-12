@@ -289,7 +289,10 @@ MODEL_CONFIG = {
         "model_id": "gemini-4-hydrogen",
         "label": "Gemini 4 Hydrogen",
         "credits": 1,
-        "thinking_level": "high",
+        # high 는 첫 글자까지 43.3초로 첫 토큰 기한(45초)에 거의 닿았다.  low 는 16.5초였고 답은
+        # 거의 같았다(2026-12-12, 연도 비교 질문 1.4만 토큰, 한 번씩).  high 로 두면 느린 날마다
+        # 45초를 기다린 뒤 다음 모델로 넘어간다.
+        "thinking_level": "low",
         # 2026-12-12 확인: thinking_level "minimal" 은 400 INVALID_ARGUMENT.
         "lowest_thinking_level": "low",
         "pricing": {"input": 1.50, "output": 7.50, "thinking": 7.50},
