@@ -4,8 +4,6 @@
 
 `rules-2026` 파이프라인은 KSAE 규정 게시판(`J_rule`)의 2026년 규정 본문만 수집해
 종목×규정유형 기준으로 분리 임베딩, 그리고 Qdrant 컬렉션 업로드까지 수행한다.
-`formula` 전용 기존 루틴(`rules`/`rules-chunk`/`rules-embed`/`rules-upload`)은
-호환성을 위해 유지한다.
 
 현재 기준(2026-08-12):
 

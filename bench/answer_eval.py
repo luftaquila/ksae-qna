@@ -381,7 +381,7 @@ def main() -> None:
     logging.getLogger(chat.__name__).addHandler(PIPELINE_LOG)
     logging.getLogger(chat.__name__).propagate = False
     if args.no_rerank:
-        async def keep_vector_order(_query, sources, limit=7, _search_query=None):
+        async def keep_vector_order(_query, sources, limit=7, _search_query=None, **_kwargs):
             return sources[:limit]
 
         chat._rerank_results = keep_vector_order

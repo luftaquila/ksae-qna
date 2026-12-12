@@ -13,9 +13,16 @@ from src import chat
 
 # 별칭은 Google 이 옮기면 예고 없이 다른 세대로 갈아탄다. 그래서 버전을 박는다.
 # 3.7-flash 와 3.5-flash 는 2026-12 에 각각 3.8-flash, 3.6-flash 로 돌려 답하고 있어서
-# 같은 모델을 두 번 시도하던 체인을 3.8 → 3.6 → 3.5-flash-lite 로 바꿨다.
+# 같은 모델을 두 번 시도하던 체인을 3.8 → 3.6 → 3.5-flash-lite 로 바꿨다.  2026-12-12 에
+# Gemini 4 Hydrogen 을 맨 앞에, 하루 20회짜리 3 Flash 를 Flash-Lite 앞에 더했다.
 def test_the_chain_pins_versions_instead_of_a_moving_alias():
-    assert chat.MODEL_CHAIN == ("gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite")
+    assert chat.MODEL_CHAIN == (
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3-flash-preview",
+        "gemini-3.5-flash-lite",
+    )
     for key in chat.MODEL_CHAIN:
         assert chat.MODEL_CONFIG[key]["model_id"] == key
         assert "latest" not in chat.MODEL_CONFIG[key]["model_id"]
@@ -25,10 +32,15 @@ def test_the_chain_pins_versions_instead_of_a_moving_alias():
 
 
 def test_chat_routing_and_credit_cost_are_fixed():
-    assert chat.PRIMARY_MODEL_KEY == "gemini-3.8-flash"
-    assert chat.UTILITY_MODEL_KEY == "gemini-3.8-flash"
+    assert chat.PRIMARY_MODEL_KEY == "gemini-4-hydrogen"
+    # 보조 호출은 하루 500회인 Flash-Lite 만 쓴다.  하루 20회짜리는 답변 몫이다.
+    assert chat.UTILITY_MODEL_CHAIN == ("gemini-3.5-flash-lite",)
+    # Hydrogen 은 thinking_level "minimal" 을 400 으로 거절한다.
+    assert chat.MODEL_CONFIG["gemini-4-hydrogen"]["lowest_thinking_level"] == "low"
     assert chat.ROUTING_MODEL_KEYS == chat.MODEL_CHAIN
-    assert all(chat.MODEL_CONFIG[key]["thinking_level"] == "high" for key in chat.MODEL_CHAIN)
+    # Hydrogen 은 high 로 첫 글자까지 43초가 걸려 45초 기한에 닿아서 low 로 쓴다.
+    assert chat.MODEL_CONFIG["gemini-4-hydrogen"]["thinking_level"] == "low"
+    assert all(chat.MODEL_CONFIG[key]["thinking_level"] == "high" for key in chat.MODEL_CHAIN[1:])
     assert chat.CHAT_CREDIT_COST == 1
     assert all(chat.get_effective_credits(key) == 1 for key in chat.ROUTING_MODEL_KEYS)
 
@@ -175,7 +187,7 @@ def test_master_rules_chip_expands_only_to_available_detail_collections(monkeypa
     finally:
         chat._qdrant = original_qdrant
 
-    assert "rules" in expanded
+    assert "rules" not in expanded
     assert expected_formula_detail in expanded
     assert expected_hidden_detail not in expanded
 
@@ -203,36 +215,7 @@ def test_collection_discovery_failure_exposes_stable_sources_only(monkeypatch):
 
     public_keys = [item["key"] for item in chat.get_public_collections()]
     assert public_keys == ["rules", "qna", "kb"]
-    assert chat.expand_collection_keys(["rules"]) == ["rules"]
-
-
-def test_legacy_rules_collection_is_not_filtered(monkeypatch):
-    captured_filters: dict[str, object] = {}
-    detail_collection = chat.COLLECTIONS["rules-formula-event-operation-2026"]
-
-    class FakeEmbedding:
-        def encode(self, _query):
-            return SimpleNamespace(tolist=lambda: [1.0])
-
-    def fake_search(_vector, collection_name, _limit, _min_score, query_filter, *_args):
-        captured_filters[collection_name] = query_filter
-        return []
-
-    monkeypatch.setattr(chat, "_model", FakeEmbedding())
-    monkeypatch.setattr(chat, "_search_collection", fake_search)
-    monkeypatch.setattr(chat, "_get_available_collections", lambda: {detail_collection})
-    chat._search_cache.clear()
-
-    chat.search_with_metadata(
-        "formula 차량기술규정 제1조",
-        collections=["rules"],
-        category=None,
-        confidence=None,
-        min_per_collection=0,
-    )
-
-    assert captured_filters[chat.COLLECTIONS["rules"]] is None
-    assert captured_filters[detail_collection] is not None
+    assert chat.expand_collection_keys(["rules"]) == []
 
 
 def test_master_rules_search_passes_global_competition_filter_to_other_collection(monkeypatch):
@@ -578,7 +561,7 @@ def test_failure_before_the_first_token_steps_down_one_generation(monkeypatch):
     async def no_rewrite(_query, _history):
         return None
 
-    async def no_rerank(_query, sources, _limit, _search_query=None):
+    async def no_rerank(_query, sources, _limit, _search_query=None, **_kwargs):
         return sources
 
     async def fake_stream(_contents, model_key, fallback_from=None, **_kwargs):
@@ -619,7 +602,7 @@ def test_the_next_generation_is_used_directly_when_the_newest_is_unavailable(mon
     async def no_rewrite(_query, _history):
         return None
 
-    async def no_rerank(_query, sources, _limit, _search_query=None):
+    async def no_rerank(_query, sources, _limit, _search_query=None, **_kwargs):
         return sources
 
     called = []
@@ -654,7 +637,7 @@ def _routing_harness(monkeypatch, fake_stream, available=None):
     async def no_rewrite(_query, _history):
         return None
 
-    async def no_rerank(_query, sources, _limit, _search_query=None):
+    async def no_rerank(_query, sources, _limit, _search_query=None, **_kwargs):
         return sources
 
     monkeypatch.setattr(chat, "_rewrite_query", no_rewrite)
@@ -693,8 +676,8 @@ def test_the_chain_walks_down_one_generation_at_a_time(monkeypatch):
     events = _routing_harness(monkeypatch, fake_stream)
 
     assert [key for key, _ in called] == list(chat.MODEL_CHAIN)
-    # 두 번 내려갔으니 fallback 이벤트도 두 번.
-    assert len([e for e in events if e.startswith("event: fallback")]) == 2
+    # 내려간 횟수만큼 fallback 이벤트가 나간다.
+    assert len([e for e in events if e.startswith("event: fallback")]) == len(chat.MODEL_CHAIN) - 1
     # 중간 오류는 사용자에게 나가지 않는다 — 마지막 세대가 답을 냈다.
     assert not any(e.startswith("event: error") for e in events)
     assert any("마지막 세대 응답" in e for e in events)
@@ -739,25 +722,14 @@ def _available(*collection_keys):
     return {chat.COLLECTIONS[key] for key in collection_keys}
 
 
-# 2026 Formula 차량기술규정 v2 가 있으면 연도 없는 예전 규정집은 같은 규정의 다른 판이라
-# 같이 검색하면 옛 조항과 새 조항이 한 답에 섞인다.
-def test_legacy_rules_are_dropped_once_the_2026_formula_technical_rules_exist():
-    available = _available("qna", "kb", chat.LEGACY_RULES_SUCCESSOR_KEY)
+# `rules` 는 칩 키일 뿐 컬렉션이 아니다. 펼치면 Qdrant 에 있는 규정 컬렉션만 남는다.
+def test_rules_chip_expands_to_available_rule_collections_only():
+    detail_key = "rules-formula-vehicle-technical-2026"
+    available = _available("qna", "kb", detail_key)
 
-    default_keys = chat.expand_collection_keys(None, available)
-    chip_keys = chat.expand_collection_keys(["rules"], available)
-
-    assert "rules" not in default_keys
-    assert chat.LEGACY_RULES_SUCCESSOR_KEY in default_keys
-    assert "rules" not in chip_keys
-    assert chat.LEGACY_RULES_SUCCESSOR_KEY in chip_keys
-
-
-def test_legacy_rules_stay_while_the_successor_is_missing():
-    available = _available("qna", "kb", "rules")
-
-    assert "rules" in chat.expand_collection_keys(None, available)
-    assert "rules" in chat.expand_collection_keys(["rules"], available)
+    assert "rules" not in chat.COLLECTIONS
+    assert chat.expand_collection_keys(None, available) == ["qna", "kb", detail_key]
+    assert chat.expand_collection_keys(["rules"], available) == [detail_key]
 
 
 # 문장 전체를 MatchText 에 넣으면 모든 단어가 들어 있는 점만 맞아서 실제 질문 대부분이
@@ -856,12 +828,13 @@ def test_rewrite_uses_minimal_thinking_and_a_larger_budget(monkeypatch):
     config = calls[0]["config"]
     assert config.max_output_tokens == chat.REWRITE_MAX_OUTPUT_TOKENS
     assert config.http_options.timeout == chat.REWRITE_TIMEOUT_S * 1000
-    # 3.8-flash 는 minimal 을 400 으로 거절해서 그 모델에는 low 를 보낸다.
-    assert calls[0]["model"] == "gemini-3.8-flash"
-    assert config.thinking_config.thinking_level.name == "LOW"
+    assert calls[0]["model"] == "gemini-3.5-flash-lite"
+    assert config.thinking_config.thinking_level.name == "MINIMAL"
 
 
 def test_minimal_thinking_is_kept_for_models_that_accept_it(monkeypatch):
+    # 3.8-flash 는 minimal 을 400 으로 거절해서 그 모델에는 low 를 보낸다.
+    monkeypatch.setattr(chat, "UTILITY_MODEL_CHAIN", ("gemini-3.8-flash", "gemini-3.5-flash-lite"))
     calls = []
     _fake_gemini(monkeypatch, RuntimeError("503"), _fake_response("ok"), calls=calls)
 
@@ -876,6 +849,7 @@ def test_minimal_thinking_is_kept_for_models_that_accept_it(monkeypatch):
 
 
 def test_utility_call_moves_to_the_next_model_on_failure(monkeypatch):
+    monkeypatch.setattr(chat, "UTILITY_MODEL_CHAIN", ("gemini-3.8-flash", "gemini-3.5-flash-lite"))
     calls = []
     _fake_gemini(
         monkeypatch,
@@ -903,29 +877,52 @@ def _sources(n):
     ]
 
 
-def test_rerank_keeps_a_floor_when_every_document_scores_low(monkeypatch):
-    scores = [{"index": i, "score": 0} for i in range(6)]
+def test_rerank_keeps_the_vector_top_when_every_document_scores_low(monkeypatch):
+    scores = [{"index": i, "score": 0} for i in range(8)]
     _fake_gemini(monkeypatch, _fake_response(json.dumps(scores)))
 
-    ranked = asyncio.run(chat._rerank_results("질문", _sources(6), 7))
+    ranked = asyncio.run(chat._rerank_results("질문", _sources(8), 7))
 
-    assert [s["source"] for s in ranked] == ["doc0", "doc1", "doc2"]
+    assert [s["source"] for s in ranked] == ["doc0", "doc1", "doc2", "doc3", "doc4"]
     assert all("rerank_score" in s for s in ranked)
 
 
-def test_rerank_filters_and_reorders_by_score(monkeypatch):
-    scores = [{"index": 0, "score": 2}, {"index": 1, "score": 9}, {"index": 2, "score": 6},
-              {"index": 3, "score": 4}, {"index": 4, "score": 1}]
+def test_rerank_fills_the_places_after_the_vector_top(monkeypatch):
+    # 재순위가 벡터 1위를 낮게 매겨도 남고, 벡터 9위·7위를 높게 매기면 남은 두 자리에 들어간다.
+    scores = [{"index": 0, "score": 1}, {"index": 1, "score": 6}, {"index": 2, "score": 5},
+              {"index": 3, "score": 4}, {"index": 4, "score": 3}, {"index": 5, "score": 2},
+              {"index": 6, "score": 7}, {"index": 7, "score": 0}, {"index": 8, "score": 9}]
     calls = []
     _fake_gemini(monkeypatch, _fake_response(json.dumps(scores)), calls=calls)
 
     ranked = asyncio.run(
-        chat._rerank_results("바하는?", _sources(5), 7, search_query="바하 방화벽 재질 규정")
+        chat._rerank_results("바하는?", _sources(9), 7, search_query="바하 방화벽 재질 규정")
     )
 
-    assert [s["source"] for s in ranked] == ["doc1", "doc2", "doc3"]
+    assert [s["source"] for s in ranked] == ["doc8", "doc6", "doc1", "doc2", "doc3", "doc4", "doc0"]
     assert "바하 방화벽 재질 규정" in calls[0]["contents"]
     assert calls[0]["config"].max_output_tokens == chat.RERANK_MAX_OUTPUT_TOKENS
+
+
+def test_rerank_additions_must_pass_the_floor(monkeypatch):
+    scores = [{"index": i, "score": 2} for i in range(9)]
+    _fake_gemini(monkeypatch, _fake_response(json.dumps(scores)))
+
+    ranked = asyncio.run(chat._rerank_results("질문", _sources(9), 7))
+
+    assert [s["source"] for s in ranked] == ["doc0", "doc1", "doc2", "doc3", "doc4"]
+
+
+def test_an_unanswered_aark_item_gets_no_fixed_place(monkeypatch):
+    sources = _sources(8)
+    sources[1] = {**sources[1], "collection": "kb", "source_type": "aark", "confidence": "미해결"}
+    scores = [{"index": i, "score": 5} for i in range(8)]
+    _fake_gemini(monkeypatch, _fake_response(json.dumps(scores)))
+
+    ranked = asyncio.run(chat._rerank_results("질문", sources, 7))
+
+    # doc1 은 고정 자리를 받지 못하고 감점(5-2=3)으로 남은 자리 경쟁에서 doc6·doc7(5)에 밀린다.
+    assert [s["source"] for s in ranked] == ["doc0", "doc2", "doc3", "doc4", "doc5", "doc6", "doc7"]
 
 
 def test_rerank_failure_keeps_vector_order_without_scores(monkeypatch):
@@ -939,6 +936,386 @@ def test_rerank_failure_keeps_vector_order_without_scores(monkeypatch):
 
     assert [s["source"] for s in ranked] == ["doc0", "doc1", "doc2", "doc3"]
     assert not any("rerank_score" in s for s in ranked)
+
+
+def test_year_comparison_is_judged_by_the_utility_model(monkeypatch):
+    calls = []
+    _fake_gemini(monkeypatch, _fake_response('{"compares_years": true}'), calls=calls)
+
+    judged = asyncio.run(chat._judge_rule_change("축전지 박스 규정 바뀐 거 있어?", "2027 축전지 박스 규정 변경"))
+
+    assert judged is True
+    assert [call["model"] for call in calls] == ["gemini-3.5-flash-lite"]
+    assert "질문: 축전지 박스 규정 바뀐 거 있어?" in calls[0]["contents"]
+    assert "2027 축전지 박스 규정 변경" in calls[0]["contents"]
+    assert calls[0]["config"].response_mime_type == "application/json"
+
+
+@pytest.mark.parametrize(
+    "response",
+    ['{"compares_years": false}', '{"compares_years": "true"}', "true", "not json", RuntimeError("503")],
+)
+def test_year_comparison_is_false_unless_the_model_says_true(monkeypatch, response):
+    _fake_gemini(monkeypatch, response if isinstance(response, Exception) else _fake_response(response))
+
+    assert asyncio.run(chat._judge_rule_change("2026 대회에서 설계 변경하면 재검차 받아야 하나요?")) is False
+
+
+def _year_stream(monkeypatch, hits, verdict):
+    seen = {"judged": [], "rerank": [], "expanded": 0, "prompt": None}
+
+    async def no_rewrite(_query, _history):
+        return None
+
+    async def judge(query, search_query=None):
+        seen["judged"].append(query)
+        return verdict
+
+    async def capture_rerank(_query, sources, _limit, _search_query=None, compare_rule_years=False):
+        seen["rerank"].append(compare_rule_years)
+        return sources
+
+    def expand(sources):
+        seen["expanded"] += 1
+        return sources
+
+    async def fake_stream(contents, model_key, fallback_from=None, **_kwargs):
+        seen["prompt"] = contents[-1].parts[0].text
+        yield 'event: token\ndata: "답"\n\n'
+        yield f'event: usage\ndata: {{"resolved_model":"{model_key}"}}\n\n'
+
+    monkeypatch.setattr(chat, "_rewrite_query", no_rewrite)
+    monkeypatch.setattr(chat, "_judge_rule_change", judge)
+    monkeypatch.setattr(chat, "_rerank_results", capture_rerank)
+    monkeypatch.setattr(chat, "_expand_rule_chapters", expand)
+    monkeypatch.setattr(chat, "_stream_gemini", fake_stream)
+    monkeypatch.setattr(
+        chat, "search_with_metadata", lambda *_a, **_k: (list(hits), {"status": "ok", "failed_collections": {}})
+    )
+    monkeypatch.setattr(chat, "is_model_available", lambda key: True)
+
+    async def run():
+        return [e async for e in chat.search_and_stream("2027년에 달라진 축전지 박스 규정")]
+
+    return seen, asyncio.run(run())
+
+
+def test_year_comparison_drives_rerank_expansion_and_prompt(monkeypatch):
+    hits = [_rule("2027 EF 5.5", "2027", "ef-5-5"), _rule("2026 제65조", "2026", "s65")]
+
+    seen, events = _year_stream(monkeypatch, hits, True)
+
+    assert seen["judged"] == ["2027년에 달라진 축전지 박스 규정"]
+    assert seen["rerank"] == [True]
+    assert seen["expanded"] == 1
+    assert "연도에 따라 달라진 점을 묻는 질문" in seen["prompt"]
+    assert _event(events, "retrieval")[0]["compare_rule_years"] is True
+
+
+def test_a_question_judged_not_to_compare_years_is_answered_the_usual_way(monkeypatch):
+    hits = [_rule("2027 EF 5.5", "2027", "ef-5-5"), _rule("2026 제65조", "2026", "s65")]
+
+    seen, _events = _year_stream(monkeypatch, hits, False)
+
+    assert seen["rerank"] == [False]
+    assert seen["expanded"] == 0
+    assert "연도에 따라 달라진 점을 묻는 질문" not in seen["prompt"]
+
+
+def test_year_comparison_is_not_asked_when_candidates_hold_one_year(monkeypatch):
+    hits = [_rule("2026 제65조", "2026", "s65"), _rule("2026 제64조", "2026", "s64")]
+
+    seen, _events = _year_stream(monkeypatch, hits, True)
+
+    assert seen["judged"] == []
+    assert seen["rerank"] == [False]
+    assert seen["expanded"] == 0
+
+
+def _rule(name, year, post_id, score=0.5, collection=None):
+    return {
+        "source": name,
+        "content": f"{name} 본문",
+        "url": "",
+        "score": score,
+        "collection": collection or f"rules-{year}",
+        "source_type": "rules",
+        "year": year,
+        "post_id": post_id,
+    }
+
+
+def test_rule_change_rerank_keeps_the_other_year(monkeypatch):
+    sources = [
+        _rule("2027 EF 5.5", "2027", "ef-5-5"),
+        _rule("2027 EF 5.2", "2027", "ef-5-2"),
+        _rule("2027 T 3.7", "2027", "t-3-7"),
+        _rule("2026 제67조", "2026", "s67"),
+        _rule("2026 제65조", "2026", "s65"),
+    ]
+    scores = [{"index": 0, "score": 9}, {"index": 1, "score": 6}, {"index": 2, "score": 5},
+              {"index": 3, "score": 1}, {"index": 4, "score": 2}]
+    calls = []
+    _fake_gemini(monkeypatch, _fake_response(json.dumps(scores)), calls=calls)
+
+    ranked = asyncio.run(
+        chat._rerank_results("2027년에 달라진 축전지 박스 규정", sources, 3, compare_rule_years=True)
+    )
+
+    # 2026 조항이 모두 하한 아래여도 재순위가 가장 높게 매긴 2026 조항 하나는 남는다.
+    assert [s["source"] for s in ranked] == ["2027 EF 5.5", "2027 EF 5.2", "2026 제65조"]
+    assert "다른 연도의 규정 조항도" in calls[0]["contents"]
+
+
+def test_rerank_without_year_comparison_drops_low_scores(monkeypatch):
+    sources = [_rule("2027 EF 5.5", "2027", "ef-5-5"), _rule("2026 제65조", "2026", "s65")]
+    calls = []
+    _fake_gemini(
+        monkeypatch, _fake_response(json.dumps([{"index": 0, "score": 9}, {"index": 1, "score": 1}])), calls=calls
+    )
+
+    ranked = asyncio.run(chat._rerank_results("축전지 박스 규정", sources, 1))
+
+    assert [s["source"] for s in ranked] == ["2027 EF 5.5"]
+    assert "다른 연도의 규정 조항도" not in calls[0]["contents"]
+
+
+def test_section_chunks_are_joined_without_repeated_headings():
+    joined = chat._join_section_chunks([
+        "[제12장] 축전지\n[제65조] 축전지 박스\n① 첫 항",
+        "[제12장] 축전지\n[제65조] 축전지 박스\n② 둘째 항",
+    ])
+
+    assert joined == "[제12장] 축전지\n[제65조] 축전지 박스\n① 첫 항\n② 둘째 항"
+
+
+class _SectionQdrant:
+    def __init__(self, sections):
+        self.by_id = {
+            chat.point_id(post_id, index): {"chunk_index": index, "content": content}
+            for post_id, chunks in sections.items()
+            for index, content in enumerate(chunks)
+        }
+        self.calls = []
+
+    def retrieve(self, collection_name, ids, with_payload, with_vectors):
+        self.calls.append(collection_name)
+        # 순서를 뒤집어 돌려줘도 chunk_index 순서로 합쳐야 한다.
+        return [SimpleNamespace(payload=self.by_id[i]) for i in reversed(ids) if i in self.by_id]
+
+
+class _FakeEncoder:
+    def __init__(self):
+        self.texts = []
+
+    def encode(self, text):
+        self.texts.append(text)
+        return SimpleNamespace(tolist=lambda: [0.1, 0.2])
+
+
+def test_rule_change_expands_the_anchor_and_its_counterpart_in_the_other_year(monkeypatch):
+    qdrant = _SectionQdrant({
+        "ef-5-5": ["[2027] EF 5.5\nEF 5.5.1 섀시 내부", "[2027] EF 5.5\nEF 5.5.5 강철 1.25 mm"],
+        "s65": ["[제65조]\n① 프레임 내부", "[제65조]\n⑤ 철판 2mm"],
+    })
+    monkeypatch.setattr(chat, "_qdrant", qdrant)
+    encoder = _FakeEncoder()
+    monkeypatch.setattr(chat, "_model", encoder)
+    searched = []
+
+    def fake_search(vector, col_name, limit, min_score, qf):
+        searched.append(col_name)
+        return [_rule("2026 제65조", "2026", "s65", score=0.8, collection="rules-2026")]
+
+    monkeypatch.setattr(chat, "_search_collection", fake_search)
+    qna = {"source": "Q&A", "content": "[답변] 예", "url": "", "score": 0.4, "collection": "qna", "post_id": 1}
+    sources = [
+        _rule("2027 EF 5.5", "2027", "ef-5-5"),
+        qna,
+        _rule("2027 EF 5.5", "2027", "ef-5-5"),
+        _rule("2027 T 3.7", "2027", "t-3-7"),
+        # 재순위가 남긴 2026 조각은 정비·충전 조항이다.  기준 절과 가까운 축전지 박스 절로 바뀐다.
+        _rule("2026 제67조", "2026", "s67"),
+    ]
+
+    expanded = chat._expand_rule_chapters(sources)
+
+    assert [s["post_id"] for s in expanded] == ["ef-5-5", 1, "t-3-7", "s65"]
+    assert expanded[0]["content"] == "[2027] EF 5.5\nEF 5.5.1 섀시 내부\nEF 5.5.5 강철 1.25 mm"
+    assert expanded[3]["content"] == "[제65조]\n① 프레임 내부\n⑤ 철판 2mm"
+    assert expanded[2]["content"] == "2027 T 3.7 본문"
+    assert expanded[1] is qna
+    # 짝은 기준 조각 하나가 아니라 기준 절 전체로 찾는다.
+    assert encoder.texts == ["[2027] EF 5.5\nEF 5.5.1 섀시 내부\nEF 5.5.5 강철 1.25 mm"]
+    assert searched == ["rules-2026"]
+
+
+def test_rule_change_keeps_the_reranked_section_when_the_counterpart_search_fails(monkeypatch):
+    monkeypatch.setattr(chat, "_qdrant", _SectionQdrant({"ef-5-5": ["EF 5.5.1"], "s67": ["제67조 ①"]}))
+    monkeypatch.setattr(chat, "_model", _FakeEncoder())
+
+    def failing_search(*_args, **_kwargs):
+        raise RuntimeError("qdrant down")
+
+    monkeypatch.setattr(chat, "_search_collection", failing_search)
+    sources = [_rule("2027 EF 5.5", "2027", "ef-5-5"), _rule("2026 제67조", "2026", "s67")]
+
+    expanded = chat._expand_rule_chapters(sources)
+
+    assert [s["content"] for s in expanded] == ["EF 5.5.1", "제67조 ①"]
+
+
+def test_rule_change_anchor_is_the_section_with_the_most_rerank_score(monkeypatch):
+    monkeypatch.setattr(chat, "_qdrant", _SectionQdrant({
+        "cf-5-2": ["CF 5.2.1 HSC"], "ef-5-5": ["EF 5.5.1 TSAC", "EF 5.5.7 부착"], "s65": ["제65조 ①"],
+    }))
+    encoder = _FakeEncoder()
+    monkeypatch.setattr(chat, "_model", encoder)
+    monkeypatch.setattr(
+        chat, "_search_collection",
+        lambda *_args: [_rule("2026 제65조", "2026", "s65", collection="rules-2026")],
+    )
+    sources = [
+        {**_rule("2027 CF 5.2", "2027", "cf-5-2"), "rerank_score": 8.0},
+        {**_rule("2027 EF 5.5", "2027", "ef-5-5"), "rerank_score": 8.0},
+        {**_rule("2027 EF 5.5", "2027", "ef-5-5"), "rerank_score": 8.0},
+        {**_rule("2026 제28조", "2026", "s28"), "rerank_score": 2.0},
+    ]
+
+    expanded = chat._expand_rule_chapters(sources)
+
+    # 조각 하나의 순위는 CF 5.2 가 앞서지만 점수를 합치면 EF 5.5 가 기준이다.
+    assert encoder.texts == ["EF 5.5.1 TSAC\nEF 5.5.7 부착"]
+    assert [s["post_id"] for s in expanded] == ["cf-5-2", "ef-5-5", "s65"]
+    assert expanded[0]["content"] == "2027 CF 5.2 본문"
+
+
+def test_rule_sections_are_not_expanded_for_a_single_year(monkeypatch):
+    qdrant = _SectionQdrant({})
+    monkeypatch.setattr(chat, "_qdrant", qdrant)
+    sources = [_rule("2027 EF 5.5", "2027", "ef-5-5"), _rule("2027 EF 5.2", "2027", "ef-5-2")]
+
+    assert chat._expand_rule_chapters(sources) == sources
+    assert qdrant.calls == []
+
+
+class _ChapterQdrant(_SectionQdrant):
+    def __init__(self, sections, chapters):
+        super().__init__(sections)
+        self.chapters = chapters
+        self.scrolls = []
+
+    def scroll(self, collection_name, scroll_filter, limit, offset, with_payload, with_vectors):
+        chapter = scroll_filter.must[0].match.value
+        self.scrolls.append((collection_name, chapter))
+        # 순서를 뒤집어 돌려줘도 절 번호, 조각 번호 순서로 합쳐야 한다.
+        payloads = self.chapters.get((collection_name, chapter), [])
+        return [SimpleNamespace(payload=payload, vector=[0.1, 0.2]) for payload in reversed(payloads)], None
+
+
+def _in(chapter, rule):
+    return {**rule, "chapter": chapter}
+
+
+def _chapter_chunk(post_id, section_num, index, content):
+    return {"id": post_id, "section_num": section_num, "chunk_index": index, "content": content}
+
+
+def test_rule_change_puts_the_whole_chapter_of_each_year_and_moved_clauses(monkeypatch):
+    qdrant = _ChapterQdrant(
+        {"ef-5-5": ["[EF 5] > EF 5.5\nEF 5.5.1", "[EF 5] > EF 5.5\nEF 5.5.5"]},
+        {
+            ("rules-2027", "EF 5"): [
+                _chapter_chunk("ef-5-10", "EF 5.10", 0, "[EF 5] > EF 5.10\nEF 5.10.1"),
+                _chapter_chunk("ef-5-5", "EF 5.5", 1, "[EF 5] > EF 5.5\nEF 5.5.5"),
+                _chapter_chunk("ef-5-5", "EF 5.5", 0, "[EF 5] > EF 5.5\nEF 5.5.1"),
+                _chapter_chunk("ef-5-3", "EF 5.3", 0, "[EF 5] > EF 5.3\nEF 5.3.3 15분"),
+            ],
+            ("rules-2026", "12장"): [
+                _chapter_chunk("s65", 65, 0, "[제65조]\n⑤ 철판 2mm"),
+                _chapter_chunk("s64", 64, 0, "[제64조]\n② AIR 분리"),
+            ],
+        },
+    )
+    monkeypatch.setattr(chat, "_qdrant", qdrant)
+    monkeypatch.setattr(chat, "_model", _FakeEncoder())
+    moved_searches = []
+    s52 = {**_in("10장", _rule("2026 제52조", "2026", "s52", collection="rules-2026")), "score": 0.8}
+    s46 = {**_in("10장", _rule("2026 제46조", "2026", "s46", collection="rules-2026")), "score": 0.7}
+    t33 = {**_in("T 3", _rule("2027 T 3.3", "2027", "t-3-3", collection="rules-2027")), "score": 0.9}
+
+    def fake_search(vector, col_name, limit, min_score, qf):
+        if qf is None:  # 다른 연도의 짝 찾기
+            return [{**_in("12장", _rule("2026 제65조", "2026", "s65", collection="rules-2026")), "score": 0.8}]
+        moved_searches.append((col_name, qf.must_not[0].match.value, min_score))
+        return [s52, s46] if col_name == "rules-2026" else [t33]
+
+    monkeypatch.setattr(chat, "_search_collection", fake_search)
+    qna = {"source": "Q&A", "content": "[답변] 예", "url": "", "score": 0.4, "collection": "qna", "post_id": 1}
+    sources = [
+        _in("EF 5", _rule("2027 EF 5.5", "2027", "ef-5-5", collection="rules-2027")),
+        qna,
+        _in("EF 5", _rule("2027 EF 5.3", "2027", "ef-5-3", collection="rules-2027")),
+        _in("T 3", _rule("2027 T 3.7", "2027", "t-3-7", collection="rules-2027")),
+        _in("13장", _rule("2026 제67조", "2026", "s67", collection="rules-2026")),
+    ]
+
+    expanded = chat._expand_rule_chapters(sources)
+
+    assert [s["post_id"] for s in expanded] == ["ef-5-5", 1, "t-3-7", "s65", "s52", "t-3-3"]
+    assert expanded[0]["content"] == (
+        "[EF 5] > EF 5.3\nEF 5.3.3 15분\n\n"
+        "[EF 5] > EF 5.5\nEF 5.5.1\nEF 5.5.5\n\n"
+        "[EF 5] > EF 5.10\nEF 5.10.1"
+    )
+    assert expanded[3]["content"] == "[제64조]\n② AIR 분리\n\n[제65조]\n⑤ 철판 2mm"
+    assert expanded[0]["chapter_expanded"] and expanded[3]["chapter_expanded"]
+    assert sorted(qdrant.scrolls) == [("rules-2026", "12장"), ("rules-2027", "EF 5")]
+    # 장 밖에서만, 다른 연도의 장을 빼고 찾는다.  0.75 아래(제46조)는 넣지 않는다.
+    assert {(col, chapter) for col, chapter, _ in moved_searches} == {("rules-2026", "12장"), ("rules-2027", "EF 5")}
+    assert all(min_score == chat.RULE_MOVED_MIN_SCORE for _, _, min_score in moved_searches)
+
+
+def test_a_chapter_too_long_falls_back_to_its_section(monkeypatch):
+    monkeypatch.setattr(chat, "RULE_CHAPTER_MAX_CHUNKS", 1)
+    qdrant = _ChapterQdrant(
+        {"ef-5-5": ["EF 5.5.1"], "s65": ["제65조 ⑤"]},
+        {
+            ("rules-2027", "EF 5"): [_chapter_chunk("ef-5-5", "EF 5.5", 0, "EF 5.5.1"), _chapter_chunk("ef-5-3", "EF 5.3", 0, "EF 5.3.3")],
+            ("rules-2026", "12장"): [_chapter_chunk("s65", 65, 0, "제65조 ⑤")],
+        },
+    )
+    monkeypatch.setattr(chat, "_qdrant", qdrant)
+    monkeypatch.setattr(chat, "_model", _FakeEncoder())
+    moved_searches = []
+
+    def fake_search(vector, col_name, limit, min_score, qf):
+        if qf is not None:
+            moved_searches.append(col_name)
+        return []
+
+    monkeypatch.setattr(chat, "_search_collection", fake_search)
+    sources = [
+        _in("EF 5", _rule("2027 EF 5.5", "2027", "ef-5-5", collection="rules-2027")),
+        _in("12장", _rule("2026 제65조", "2026", "s65", collection="rules-2026")),
+    ]
+
+    expanded = chat._expand_rule_chapters(sources)
+
+    assert [s["content"] for s in expanded] == ["EF 5.5.1", "제65조 ⑤"]
+    assert [s["chapter_expanded"] for s in expanded] == [False, True]
+    # 장을 통째로 넣은 연도가 하나뿐이면 옮겨진 조항은 찾지 않는다.
+    assert moved_searches == []
+
+
+def test_rule_change_prompt_asks_for_a_clause_by_clause_comparison():
+    sources = [_rule("2027 EF 5.5", "2027", "ef-5-5"), _rule("2026 제65조", "2026", "s65")]
+
+    prompt = chat._build_prompt("2027년에 축전지 박스 규정 달라진 점", sources, compare_rule_years=True)
+    plain = chat._build_prompt("2027년에 축전지 박스 규정 달라진 점", sources)
+
+    assert "연도에 따라 달라진 점을 묻는 질문" in prompt
+    assert "연도에 따라 달라진 점을 묻는 질문" not in plain
 
 
 def test_rerouted_model_is_detected():
@@ -1042,7 +1419,7 @@ def test_eval_can_exclude_the_source_qna_post(monkeypatch):
     async def no_rewrite(_query, _history):
         return None
 
-    async def capture_rerank(_query, sources, _limit, _search_query=None):
+    async def capture_rerank(_query, sources, _limit, _search_query=None, **_kwargs):
         seen["sources"] = sources
         return sources
 
@@ -1211,10 +1588,8 @@ def test_only_the_last_model_gets_the_long_first_text_deadline(monkeypatch):
 
     _routing_harness(monkeypatch, fake_stream)
 
-    assert deadlines == [
-        (chat.MODEL_CHAIN[0], None),
-        (chat.MODEL_CHAIN[1], None),
-        (chat.MODEL_CHAIN[2], chat.LAST_MODEL_FIRST_TOKEN_TIMEOUT_S),
+    assert deadlines == [(key, None) for key in chat.MODEL_CHAIN[:-1]] + [
+        (chat.MODEL_CHAIN[-1], chat.LAST_MODEL_FIRST_TOKEN_TIMEOUT_S)
     ]
 
 

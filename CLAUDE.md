@@ -50,8 +50,15 @@ python bench/answer_eval.py --n 20 --since 2022-01-01 --out bench/output/eval.js
 
 ### Model Routing
 
-- 사용자 모델 선택은 없다. 서버가 **Flash 계열을 한 세대씩 내려가며** 시도한다:
-  `gemini-3.8-flash` → `gemini-3.6-flash` → `gemini-3.5-flash-lite` (`src/chat.py`의 `MODEL_CHAIN`)
+- 사용자 모델 선택은 없다. 서버가 **한 세대씩 내려가며** 시도한다:
+  `gemini-4-hydrogen` → `gemini-3.8-flash` → `gemini-3.6-flash` → `gemini-3-flash-preview` →
+  `gemini-3.5-flash-lite` (`src/chat.py`의 `MODEL_CHAIN`). Hydrogen 은 2026-12-12 에 맨 앞에
+  더했다 — 그날 3.8 은 503, 3.6 은 무료 티어 일일 한도(20회) 초과였다. 무료 티어에서 먼저 닿는
+  한도는 모델별 일일 요청 수다(Hydrogen·3.8·3.6·3 Flash 하루 20회, 3.5 Flash-Lite 500회). 분당 입력
+  토큰은 1%도 쓰지 않는다. 그래서 같은 날 하루 20회짜리 3 Flash 를 Flash-Lite 앞에 더했다.
+  **Hydrogen 은 생각 수준 low 로 쓴다.** high 는 첫 글자까지 43.3초로 `FIRST_TOKEN_TIMEOUT_S`(45초)에
+  거의 닿아 그날 두 번 시간 초과로 다음 모델에 넘어갔다. low 는 16.5초였고 답은 거의 같았다(연도 비교
+  질문 1.4만 토큰, 한 번씩)
 - **버전을 박아도 Google 이 다른 모델로 돌려 답할 수 있다.** 2026-12 에 `gemini-3.7-flash`는
   3.8-flash 로, `gemini-3.5-flash`는 3.6-flash 로 답하고 있었다(응답의 `model_version`). 예전
   체인 3.7 → 3.6 → 3.5 는 실제로는 3.8 → 3.6 → 3.6 이라 마지막 단계가 같은 모델을 다시
@@ -83,7 +90,10 @@ python bench/answer_eval.py --n 20 --since 2022-01-01 --out bench/output/eval.js
   끊겼습니다"). 보이는 글자 없이 끝나면 오류로 보고 다음 모델로 간다. 답변 상한은
   `ANSWER_MAX_OUTPUT_TOKENS`(16384) — **생각 토큰도 이 상한에 포함된다**
 - **보조 호출(재작성·재순위)은 `_generate_utility()`** 를 거친다. `UTILITY_MODEL_CHAIN`
-  (3.8-flash → 3.5-flash-lite)을 짧은 기한으로 내려가고, STOP 이 아닌 응답은 버린다.
+  (3.5-flash-lite 하나)을 짧은 기한으로 부르고, STOP 이 아닌 응답은 버린다. 예전에는 3.8-flash 가
+  먼저라 질문마다 그 모델의 하루 20회를 한두 번씩 써서 답변 몫이 줄었다. Gemini Decision 1(하루
+  1만 회)로 재순위를 옮기는 것도 재 봤지만(2026-12-12, Q&A 29문항) 원래 답변 글이 상위 7개에 드는
+  비율이 0.79 로 벡터 순서(0.90)·Flash-Lite(0.85)보다 낮았다.
   예전 상한(재작성 150, 재순위 700 토큰)은 생각 토큰에 다 먹혀서 **재순위는 80번 중 한 번도
   성공하지 못했고**(JSON 이 잘려 벡터 순서로 대체), 재작성은 "User: 바하는? (" 같은 조각을
   검색어로 썼다. 3.8-flash 는 `thinking_level="minimal"`을 400 으로 거절하므로
@@ -109,8 +119,8 @@ python bench/answer_eval.py --n 20 --since 2022-01-01 --out bench/output/eval.js
 `mcp_server.py`와 `src/chat.py`의 `search()`에서 동일 패턴:
 - BGE-M3 encode → `qdrant.query_points()` → payload에서 source/content 추출
 - payload 스키마는 **`src/payloads.py`에 TypedDict로 선언**돼 있다. 산문 설명이 아니라 그쪽이 계약이다
-- payload 구조로 컬렉션 타입 구분: `source_type == "aark"` → 지식베이스, `title` 있으면 Q&A, `chapter` 있으면 규정집.
-  **판정 순서 주의** — 지식베이스 payload도 `chapter`를 갖고 있으므로 `source_type`을 먼저 본다
+- payload 구조로 컬렉션 타입 구분: `source_type == "aark"` → 지식베이스, `source_type == "rules"` → 규정,
+  `title` 있으면 Q&A. **판정 순서 주의** — Q&A payload에는 `source_type`이 없으므로 `source_type`을 먼저 본다
 - `src/chat.py`는 dense 에 `MatchText` 전문 검색 arm 을 붙여 RRF 로 합친다(`_lexical_match_texts`).
   `MatchText`는 **모든 단어가 들어 있는 점만** 맞는다. 질문 전체를 넣는 arm 은 짧은 키워드
   질문(실사용 질문의 7%)에서만 결과가 있고 문장 질문에서는 0건이다. 그래서 부품 번호
@@ -144,10 +154,35 @@ python bench/answer_eval.py --n 20 --since 2022-01-01 --out bench/output/eval.js
 - Q&A 검색 결과에는 작성일(`date`)이 실리고 프롬프트 문서 머리에 `(작성일 …)`으로 들어간다.
   게시판은 2025-02-23 이후 글이 없어서, 날짜 없이는 지난 규정의 해석을 현재 규정처럼 인용한다.
   시스템 프롬프트가 2026 규정과 다르면 규정을 따르고 차이를 짚으라고 지시한다
-- 재순위는 후보 전체를 0–10 점으로 매기고 `RERANK_MIN_SCORE`(3) 미만을 버린다. 남는 게
-  `RERANK_MIN_KEEP`(3)보다 적으면 상위 3개를 남긴다 — Flash-Lite 는 관련 문서까지 전부 0 점을
-  주기도 했다. 재순위가 실패하면 벡터 순서를 쓰고, `retrieval` 이벤트의 `reranked`가 false 다.
-  후보가 0~1개라 재순위를 부르지 않았으면 null 이다
+- 재순위는 후보 전체를 0–10 점으로 매긴다. **일반 질문은 벡터 순서 상위 `RERANK_VECTOR_KEEP`(5)개를
+  점수와 상관없이 남기고, 남은 자리만 재순위가 `RERANK_MIN_SCORE`(3) 이상으로 매긴 후보로 채운다**
+  (`_vector_then_rerank`; 답변 없는 AARK 자료는 고정 자리를 받지 않는다). Q&A 글 29개를 질문으로 쓰고
+  그 글을 정답으로 둔 벤치에서 원래 답변이 근거 7개에 든 문항이 재순위 상위 7개는 25, 벡터 상위 7개는
+  26, 벡터 5개 + 재순위 2개는 29였다(2026-12-12). 재순위는 벡터가 12~16위로 둔 답을 1위로 올리기도,
+  벡터 1~3위의 답을 9~15위로 내리기도 했다. 연도 비교 질문은 예전처럼 하한 아래를 버리고, 남는 게
+  `RERANK_MIN_KEEP`(3)보다 적으면 상위 3개를 남긴다 — Flash-Lite 는 관련 문서까지 전부 0 점을 주기도
+  했다. 재순위가 실패하면 벡터 순서를 쓰고, `retrieval` 이벤트의 `reranked`가 false 다. 후보가 0~1개라
+  재순위를 부르지 않았으면 null 이다
+- **연도 간 규정 변경 질문**("2027년에 달라진 …", "작년이랑 바뀐 …")은 따로 다룬다. 연도 비교인지는
+  후보에 두 해 이상의 규정이 있을 때만 Flash-Lite 가 질문을 읽고 판단한다(`_judge_rule_change`,
+  호출이 실패하면 일반 질문). 예전 정규식은 "축전지 박스 규정 바뀐 거 있어?"를 놓치고 "2026 대회에서
+  설계 변경하면 재검차 받아야 하나요?"를 연도 비교로 잡았다. 재순위 프롬프트에 다른 연도의 같은 조항도 근거라고 알리고, 연도마다 재순위 최고 규정
+  조각 하나는 하한 아래여도 남긴다(`_with_each_rule_year`). 예전에는 "2027년에 달라진" 질문에서
+  2026 조항이 전부 하한 아래로 떨어져 비교 대상이 없었다. 근거에 두 연도 이상의 규정이 있으면
+  재순위 점수를 절 단위로 합쳐 가장 높은 절을 기준으로 삼고(조각 하나의 순위로는 Flash-Lite 가
+  CF 5.2 하이브리드 저장 컨테이너를 EF 5.5 축전지와 같은 점수로 매겨 기준이 바뀌었다), 다른 연도의
+  짝은 **기준 절 전체로 벡터 검색한 가장 가까운 절**이다(`_rule_counterpart`). 재순위가 고른 다른
+  연도 조각은 실행마다 흔들렸고(제65조 축전지 박스 ↔ 제67조 정비 및 충전), 기준 조각 하나로 찾으면
+  2027 EF 5.5 첫 조각이 2026 제46조 구성요소를 가리켰다. 연도마다 그 절이 속한 **장 전체**를 넣는다
+  (`_expand_rule_chapters`; 조각이 `RULE_CHAPTER_MAX_CHUNKS`보다 많은 장은 절만). 절 하나만 넣으면
+  같은 장의 다른 절에 있는 조항(2026 제64조 AIR 분리, 2027 EF 5.3.3 세그먼트 제거 15분)을 못 보고
+  새로 생겼다고 하거나 놓쳤다. 장 밖으로 옮겨진 조항은 한 연도 장의 조각마다 다른 연도의 장 밖에서
+  가장 가까운 조각을 찾아 유사도 `RULE_MOVED_MIN_SCORE`(0.75) 이상을 넣는다(`_moved_rule_chunks`:
+  2026 제52조 초기 충전 ↔ 2027 EF 5.7, 제68조 에너지 미터 ↔ EF 4.6). 조각 하나에 조항이 여럿이라
+  조항 하나만 옮겨진 경우(2026 제65조 ⑩ 40g → 2027 T 3.3.1)는 못 찾는다. 답변 프롬프트에는 조항끼리
+  대조하고 질문이 묻는 사항만 비교하라는 지시가 붙는다. 같은 장 단위 근거(1.4만 토큰)로 3 Flash 는
+  EF 5.5 세부를 빠뜨리고 두 군데 틀렸고, Hydrogen 은 원문과 맞춰 본 범위에서 틀린 곳 없이 가장
+  많이 짚었다(2026-12-12, 각 한 번)
 
 ### 소스 레지스트리
 
@@ -157,15 +192,14 @@ python bench/answer_eval.py --n 20 --since 2022-01-01 --out bench/output/eval.js
 
 | 키 | 컬렉션 | 라벨 | 권위 | 필터 |
 |---|---|---|---|---|
-| `rules` | `ksae-formula-rules` | 규정 | 공식 | — |
+| `rules` | 없음 (규정 컬렉션으로 펼침) | 규정 | 공식 | `competition`·`document_type` |
 | `qna` | `ksae-qna` | Q&A | 공식 해석 | `category` |
 | `kb` | `ksae-aark-kb` | AARK | 경험담 | — |
 
-`rules`(`ksae-formula-rules`)는 연도 없는 예전 Formula 차량기술규정이다.
-`ksae-rules-formula-vehicle-technical-2026-v2`가 있으면 **검색에서 뺀다**
-(`_legacy_rules_superseded`) — 같이 찾으면 옛 조항과 2026 조항이 한 답에 섞였다(실사용 80턴 중
-20턴). `bench/legacy_rules_coverage.py`로 확인한 결과 예전 청크 161개 중 98.8%가 2026 컬렉션에
-코사인 0.8 이상인 짝이 있고 100%가 0.7 이상이다. 가장 약한 짝도 같은 조항을 다르게 자른 것이었다.
+`rules`는 자기 컬렉션이 없는 칩 키다. 고르면 `src/rules_registry.py`가 `RULES_COLLECTION_YEAR`로 만든
+대회 × 문서 유형별 규정 컬렉션 중 **Qdrant에 실제로 있는 것**으로 펼친다(`expand_collection_keys`).
+연도 없는 예전 Formula 차량기술규정 `ksae-formula-rules`는 2026 컬렉션과 같은 조항이 한 답에 섞여서
+검색에서 빼 두었다가 2026-12-11 Qdrant에서 지웠다.
 
 지식베이스는 `url`이 없다(익명 채팅이라 링크할 원문이 없음). 대신 `dates`·`confidence`를
 검색 결과에 실어 보내 UI가 발언일과 신뢰도 배지로 표시한다.
@@ -311,6 +345,14 @@ Incremental 모드는 기존 posts.json과 비교하여 신규만 처리.
 - 모든 청크에 `[분야] 장 > 절` / `[주제] ...` 문맥 머리말을 붙여 단독으로 읽히게 한다
 - 분할은 **줄 경계 우선**. 줄 내부를 자르면 `결론:` 같은 라벨이 값과 분리된다
 
+`rules-fsk`는 luftaquila/fsk-rules 규정집을 올린다(`src/fsk_rules_chunker.py`). 원문 `rules.md`는
+조항을 라벨(`\ref{…}`)로 가리키고 번호는 fsk-rules 빌드만 매기므로, **웹 빌드(`node tools/web.ts <폴더>`)
+HTML을 읽는다.** h3 절마다 조항(h4)을 통째로 묶고, 한 조항이 상한을 넘을 때만 줄 경계에서 자른다
+(이어지는 조각은 `<조항 번호> (이어짐)`으로 시작). `[2028년 도입]` 인용문은 줄마다 표시를 붙여
+잘려도 아직 시행 전임이 남는다. 규정집은 문서 하나라 연도마다 컬렉션 하나(`collection_name`)이고
+`document_type`이 없다. 2027 규정(`2027-preview-1`)이 `ksae-rules-formula-2027-v2`에 있지만
+`COLLECTION_REGISTRY`에 없어서 검색에는 연결되지 않았다
+
 ### Frontend
 
 바닐라 JS (`static/`). SSE via `fetch` + `ReadableStream`. marked.js로 마크다운 렌더링. CSS 변수 기반 라이트/다크 테마.
@@ -335,8 +377,6 @@ Incremental 모드는 기존 posts.json과 비교하여 신규만 처리.
 ## Caveats
 
 - `data/`, `.env`는 .gitignore
-- **`ksae-formula-rules` 적재 코드가 레포에 없다.** 규정집 161점은 재현 불가 상태이므로
-  갱신·복구가 필요하면 `src/kb_chunker.py`와 같은 규격으로 파이프라인을 먼저 복원할 것
 - `requirements.txt`에 버전이 고정돼 있지 않다. `src/chunker.py`가 `transformers`를 직접
   import하는데 선언은 sentence-transformers 경유 전이 의존이다
 - Python은 3.12~3.13을 쓸 것. 3.14는 torch 휠이 없다

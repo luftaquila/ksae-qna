@@ -40,7 +40,6 @@ logger = logging.getLogger(__name__)
 
 SOURCE_TYPE = "formula-rules"
 DEFAULT_OUTPUT = "data/processed/rules_chunks.json"
-DEFAULT_SOURCE = "data/raw/formula-2026-2026.pdf"
 DEFAULT_MANIFEST = "data/raw/rules-2026-manifest.json"
 DEFAULT_RULES_YEAR = "2026"
 
@@ -549,43 +548,6 @@ def _chunk_formula_text(input_path: Path, meta: dict[str, Any]) -> list[dict[str
     for section in sections:
         chunked = _chunk_formula_section(section, base_meta)
         chunks.extend(chunked)
-    return chunks
-
-
-def chunk_rules(
-    input_path: str | Path = DEFAULT_SOURCE,
-    output_path: str | Path = DEFAULT_OUTPUT,
-) -> list[dict[str, Any]]:
-    """Parse Formula Student Korea 규정 PDF and split by 장/조."""
-    input_path = Path(input_path)
-    output_path = Path(output_path)
-
-    source_meta = {
-        "source_post_id": input_path.name,
-        "title": input_path.name,
-        "source_url": "",
-        "source_file": str(input_path),
-        "source_filename": input_path.name,
-        "competition": "formula",
-        "document_type": "vehicle-technical",
-        "year": DEFAULT_RULES_YEAR,
-    }
-
-    chunks = _chunk_formula_text(input_path, source_meta)
-    if not chunks:
-        logger.warning("No sections matched formula parser; fallback to generic chunking")
-        raw_text, _raw = _load_text(input_path)
-        chunks = _build_generic_chunks(raw_text, source_meta)
-
-    chunks.sort(
-        key=lambda c: (
-            _safe_int(c.get("chapter_num", 0)),
-            _safe_int(c.get("section_num", 0)),
-            _safe_int(c.get("chunk_index", 0)),
-        )
-    )
-    _write_chunks(chunks, output_path)
-    _print_chunk_stats(chunks)
     return chunks
 
 

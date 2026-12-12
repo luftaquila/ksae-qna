@@ -50,7 +50,7 @@ _anthropic: anthropic.AsyncAnthropic | None = None
 _model_enabled: dict[str, bool] = {}
 _model_health: dict[str, dict[str, Any]] = {}
 
-PROMPT_VERSION = "2026-12-quality-v4"
+PROMPT_VERSION = "2026-12-quality-v5"
 # 폴백은 Gemini 안에서만 한다.  Pro 는 이 키에서 무료 티어 한도가 0 이라(429
 # RESOURCE_EXHAUSTED, limit: 0) 체인에 넣지 않는다.
 #
@@ -60,10 +60,26 @@ PROMPT_VERSION = "2026-12-quality-v4"
 # 실제로 3.8 → 3.6 → 3.6 이었고, Flash 가 과부하면 셋이 같이 503 을 냈다.
 # 마지막 자리는 같은 Flash 가 아니라 Flash-Lite 다.  답의 질은 낮아도 오류보다 낫다.
 # 요청한 버전과 응답의 model_version 이 다르면 관리자 모델 화면에 표시된다.
-MODEL_CHAIN = ("gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite")
+# 맨 앞은 Gemini 4 Hydrogen 이다.  Google 이 3.8 Flash 의 후속 기본 모델로 내놓았고
+# 단가는 3.8 Flash 의 2027 단가와 같다.  2026-12-12 에 3.8 Flash 는 503(high demand),
+# 3.6 Flash 는 무료 티어 일일 한도 20회 초과(429)였는데 Hydrogen 은 같은 키로 답했다.
+#
+# 무료 티어에서 먼저 닿는 한도는 모델별 일일 요청 수다(2026-12-12 AI Studio): Hydrogen·3.8·3.6·
+# 3 Flash 는 하루 20회, 3.5 Flash-Lite 는 500회.  분당 입력 토큰(25만)은 1%도 쓰지 않았다.  그래서
+# 하루 20회짜리는 답변에만 쓰고, 그 넷을 다 쓰면 Flash-Lite 로 간다.  3 Flash 는 preview 지만
+# 2026-12-12 에 다른 모델로 돌리지 않고 자기 이름으로 답했다.
+MODEL_CHAIN = (
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash-lite",
+)
 PRIMARY_MODEL_KEY = MODEL_CHAIN[0]
-# 질문 재작성·재순위 같은 짧은 보조 호출.  본 답변과 같은 Flash 가 막히면 Flash-Lite 로 넘긴다.
-UTILITY_MODEL_CHAIN = ("gemini-3.8-flash", "gemini-3.5-flash-lite")
+# 질문 재작성·재순위 같은 짧은 보조 호출.  예전에는 3.8 Flash 가 먼저라 질문마다 그 하루 20회를
+# 한두 번씩 써서 답변 몫이 줄었다.  하루 500회인 Flash-Lite 만 쓴다.  Gemini Decision 1(하루 1만 회)로
+# 재순위를 옮기는 것도 재 봤지만 Q&A 벤치에서 벡터 순서보다 나빴다(CLAUDE.md Model Routing).
+UTILITY_MODEL_CHAIN = ("gemini-3.5-flash-lite",)
 UTILITY_MODEL_KEY = UTILITY_MODEL_CHAIN[0]
 ROUTING_MODEL_KEYS = MODEL_CHAIN
 # 도달할 수 없는 Anthropic 분기만 아직 이 이름을 참조한다.  라우팅은 MODEL_CHAIN 이 한다.
@@ -83,6 +99,27 @@ RERANK_THINKING_LEVEL = "low"
 # 매기면 근거가 0개가 되므로 상위 RERANK_MIN_KEEP 개는 남긴다.
 RERANK_MIN_SCORE = 3
 RERANK_MIN_KEEP = 3
+# 일반 질문은 벡터 순서 상위 RERANK_VECTOR_KEEP 개를 재순위 점수와 상관없이 남기고, 남은 자리만
+# 재순위가 RERANK_MIN_SCORE 이상으로 매긴 후보로 채운다.  Q&A 글 29개를 질문으로 쓰고 그 글을
+# 정답으로 둔 벤치(후보 28개, 근거 7개)에서 원래 답변이 근거에 든 문항이 재순위 상위 7개는 25,
+# 벡터 상위 7개는 26, 벡터 5개 + 재순위 2개는 29였다(2026-12-12).  재순위는 벡터가 12~16위로 둔
+# 답을 1위로 올리고, 벡터 1~3위의 답을 9~15위로 내리기도 했다.  연도 비교 질문은 따로 다룬다.
+RERANK_VECTOR_KEEP = 5
+# 연도 간 규정 변경 질문은 연도마다 가장 관련 있는 절을 통째로 근거에 넣는다.  규정 컬렉션의
+# 절 하나는 많아야 11조각이었다(2026-12-12).  이보다 긴 절은 뒤가 잘린다.
+RULE_SECTION_MAX_CHUNKS = 16
+# 그 절이 속한 장 전체를 넣는다.  절 하나만 넣으면 같은 장의 다른 절에 있는 조항(2026 제64조의
+# AIR 분리, 2027 EF 5.3.3 의 15분)을 보지 못하고 새로 생겼다고 하거나 놓쳤다.  장은 가장 큰
+# 것이 2027 T 3 약 9,400토큰, 2026 제10장 약 7,500토큰이다(2026-12-12).  이보다 조각이 많은 장은
+# 절만 넣는다.
+RULE_CHAPTER_MAX_CHUNKS = 48
+# 장 밖으로 옮겨진 조항.  한 연도 장의 조각마다 다른 연도의 장 밖에서 가장 가까운 조각을 찾아
+# 이 유사도 이상만 넣는다.  2026 제68조 에너지 미터 → 2027 EF 4.6 이 0.82, 제67조 충전 → EF 7.1 이
+# 0.75, 2027 EF 5.7 초기 충전 → 2026 제52조가 0.80 이었고 관계없는 짝은 0.73 이하였다
+# (2026-12-12).  조각 하나에 조항이 여럿이라 조항 하나만 옮겨진 경우는 못 찾는다: 2026 제65조 ⑩
+# 40g 기준 → 2027 T 3.3.1 의 짝은 T 9.2.1(0.67)이었다.
+RULE_MOVED_MIN_SCORE = 0.75
+RULE_MOVED_MAX_CHUNKS = 4
 
 # 시간 상한.  SDK 는 timeout 기본값이 없고 retry_options 가 없으면 재시도도 하지 않아서,
 # 503 대신 응답이 멈추면 한 요청이 20분 넘게 붙잡혀 있었다.  asyncio 쪽 상한은 HTTP
@@ -97,6 +134,9 @@ CHUNK_IDLE_TIMEOUT_S = 60
 ANSWER_HTTP_TIMEOUT_MS = 180_000
 REWRITE_TIMEOUT_S = 10
 RERANK_TIMEOUT_S = 25
+# 연도 비교 판단은 JSON 한 줄이라 재작성과 같은 상한·기한을 쓴다.
+RULE_CHANGE_MAX_OUTPUT_TOKENS = REWRITE_MAX_OUTPUT_TOKENS
+RULE_CHANGE_TIMEOUT_S = REWRITE_TIMEOUT_S
 
 EMBEDDING_MODEL = "BAAI/bge-m3"
 # 검색 소스 레지스트리 — 컬렉션을 추가할 때 고쳐야 하는 유일한 곳.
@@ -106,15 +146,12 @@ EMBEDDING_MODEL = "BAAI/bge-m3"
 
 def _build_collection_registry() -> dict[str, dict]:
     registry: dict[str, dict] = {
+        # 규정 칩. 자기 컬렉션은 없고, 고르면 아래 연도별 규정 컬렉션 중 Qdrant 에 있는 것으로 펼친다.
         "rules": {
-            "collection": "ksae-formula-rules",
             "label": "규정",
             "description": "2026 대회 규정 전체 (Formula/Baja/EV)",
             "authority": "공식",
             "source_type": "rules",
-            "competition": "formula",
-            "document_type": "vehicle-technical",
-            "supports_filters": False,
             "year": RULES_COLLECTION_YEAR,
         },
         "qna": {
@@ -154,7 +191,7 @@ def _build_collection_registry() -> dict[str, dict]:
 
 
 COLLECTION_REGISTRY: dict[str, dict] = _build_collection_registry()
-COLLECTIONS = {key: meta["collection"] for key, meta in COLLECTION_REGISTRY.items()}
+COLLECTIONS = {key: meta["collection"] for key, meta in COLLECTION_REGISTRY.items() if "collection" in meta}
 RULE_COLLECTION_NAMES = tuple(
     meta["collection"]
     for key, meta in COLLECTION_REGISTRY.items()
@@ -180,8 +217,6 @@ def _is_active_rule_collection_key(
     available_collections: set[str] | None = None,
 ) -> bool:
     """Return True if a rules key is backed by an existing collection."""
-    if collection_key == "rules":
-        return True
     meta = COLLECTION_REGISTRY.get(collection_key)
     if not meta or meta.get("source_type") != "rules" or not meta.get("supports_filters", False):
         return True
@@ -208,18 +243,6 @@ def get_public_collections() -> list[dict[str, Any]]:
     ]
 
 
-# 예전 `ksae-formula-rules` 는 Formula 차량기술규정 하나를 연도 표기 없이 담고 있다.
-# 같은 규정집의 2026 컬렉션이 있으면 둘이 함께 검색돼 같은 조항이 근거 슬롯을 두 번
-# 차지했다(2026-09~12 답변 80건 중 20건).  예전 컬렉션은 종목 필터·규정 가중치에서도
-# 빠져 있으므로, 후속 컬렉션이 있을 때는 검색하지 않는다.
-LEGACY_RULES_SUCCESSOR_KEY = f"rules-formula-vehicle-technical-{RULES_COLLECTION_YEAR}"
-
-
-def _legacy_rules_superseded(available_collections: set[str] | None) -> bool:
-    successor = COLLECTION_REGISTRY.get(LEGACY_RULES_SUCCESSOR_KEY)
-    return bool(successor and available_collections and successor["collection"] in available_collections)
-
-
 def expand_collection_keys(
     collections: list[str] | None,
     available_collections: set[str] | None = None,
@@ -228,23 +251,17 @@ def expand_collection_keys(
     expanded: list[str] = []
     if available_collections is None:
         available_collections = _get_available_collections()
-    legacy_superseded = _legacy_rules_superseded(available_collections)
 
     if not collections:
         return [
             key
             for key in COLLECTIONS
             if _is_active_rule_collection_key(key, available_collections)
-            and not (key == "rules" and legacy_superseded)
         ]
 
     for key in collections:
         if key == "rules":
-            if not legacy_superseded:
-                expanded.append("rules")
             for detail_key, detail_meta in COLLECTION_REGISTRY.items():
-                if detail_key == "rules":
-                    continue
                 if detail_meta.get("source_type") != "rules" or not detail_meta.get("supports_filters", False):
                     continue
                 if available_collections is not None and detail_meta["collection"] not in available_collections:
@@ -259,7 +276,7 @@ def expand_collection_keys(
             continue
         expanded.append(key)
 
-    return [key for key in expanded if key == "rules" or _is_active_rule_collection_key(key, available_collections)]
+    return [key for key in expanded if _is_active_rule_collection_key(key, available_collections)]
 
 # 같은 소주제(section)에서 올라오는 청크 상한. AARK는 항목 하나가 곧 post_id라
 # MAX_CHUNKS_PER_POST 가 사실상 동작하지 않아 별도 상한이 필요하다.
@@ -272,6 +289,20 @@ _CACHE_MAX = 100
 MAX_CHUNKS_PER_POST = 2
 
 MODEL_CONFIG = {
+    # AI Studio 가격표(2026-12-12 확인): $1.50/$7.50, 1M 컨텍스트 전 구간 같은 단가.
+    "gemini-4-hydrogen": {
+        "provider": "gemini",
+        "model_id": "gemini-4-hydrogen",
+        "label": "Gemini 4 Hydrogen",
+        "credits": 1,
+        # high 는 첫 글자까지 43.3초로 첫 토큰 기한(45초)에 거의 닿았다.  low 는 16.5초였고 답은
+        # 거의 같았다(2026-12-12, 연도 비교 질문 1.4만 토큰, 한 번씩).  high 로 두면 느린 날마다
+        # 45초를 기다린 뒤 다음 모델로 넘어간다.
+        "thinking_level": "low",
+        # 2026-12-12 확인: thinking_level "minimal" 은 400 INVALID_ARGUMENT.
+        "lowest_thinking_level": "low",
+        "pricing": {"input": 1.50, "output": 7.50, "thinking": 7.50},
+    },
     # pricing 은 비용 표시용이다.  AI Studio 가격표(2026-12-11 확인): 3.8·3.6 Flash 는
     # 2026-12-31 까지 $0.75/$3.75, 2027-01-01 부터 $1.50/$7.50.  곧 적용될 값을 쓴다.
     # 3.5 Flash-Lite 는 $0.30/$2.50.
@@ -292,6 +323,15 @@ MODEL_CONFIG = {
         "credits": 1,
         "thinking_level": "high",
         "pricing": {"input": 1.50, "output": 7.50, "thinking": 7.50},
+    },
+    # 모델 페이지 가격(2026-12-12 확인): $0.50/$3.00.
+    "gemini-3-flash-preview": {
+        "provider": "gemini",
+        "model_id": "gemini-3-flash-preview",
+        "label": "Gemini 3 Flash",
+        "credits": 1,
+        "thinking_level": "high",
+        "pricing": {"input": 0.50, "output": 3.00, "thinking": 3.00},
     },
     "gemini-3.5-flash-lite": {
         "provider": "gemini",
@@ -556,9 +596,7 @@ def check_qdrant_health() -> bool:
             COLLECTIONS["qna"],
             COLLECTIONS["kb"],
         }
-        has_formula_rules = COLLECTIONS["rules"] in available
-        has_rules_2026 = _candidate_rules_collections(available)
-        return required.issubset(available) and (has_formula_rules or has_rules_2026)
+        return required.issubset(available) and _candidate_rules_collections(available)
     except Exception:
         logger.exception("Qdrant health check failed")
         return False
@@ -609,8 +647,8 @@ def get_collection_freshness(force: bool = False) -> dict[str, Any]:
 
     existing = _get_available_collections()
     collections = []
-    for key, meta in COLLECTION_REGISTRY.items():
-        name = meta["collection"]
+    for key, name in COLLECTIONS.items():
+        meta = COLLECTION_REGISTRY[key]
         # 규정은 대회·문서별 컬렉션이 많고 일부는 일부러 비어 있다. 있는 것만 싣고,
         # 늘 있어야 하는 Q&A·AARK 는 없을 때도 싣는다.
         if name not in existing and key not in ("qna", "kb"):
@@ -1038,9 +1076,6 @@ def _search_collection(
             category = payload.get("category") or ""
             source = f"[{category}] {payload['title']}" if category else payload["title"]
             url = payload.get("url", "")
-        elif "chapter" in payload:
-            source = f"제{payload.get('chapter_num', '')}장 {payload.get('chapter', '')} > {payload.get('section', '')}"
-            url = ""
         else:
             source = ""
             url = ""
@@ -1089,6 +1124,8 @@ def _search_collection(
             hit_item["competition"] = payload["competition"]
         if payload.get("document_type"):
             hit_item["document_type"] = payload["document_type"]
+        if payload.get("year"):
+            hit_item["year"] = str(payload["year"])
         if payload.get("document_type_label"):
             hit_item["document_type_label"] = payload["document_type_label"]
         if payload.get("category"):
@@ -1293,6 +1330,45 @@ def search(
     return hits[:limit]
 
 
+def _rule_years(sources: list[dict]) -> set[str]:
+    return {
+        str(source["year"])
+        for source in sources
+        if source.get("source_type") == "rules" and source.get("year")
+    }
+
+
+async def _judge_rule_change(query: str, search_query: str | None = None) -> bool:
+    """Ask the utility model whether the question asks how the rules changed between years.
+
+    False when the call fails: the question is then answered the usual way.
+    """
+    question = f"질문: {query}"
+    if search_query and search_query != query:
+        question += f"\n(대화 맥락을 반영한 검색어: {search_query})"
+    prompt = f"""다음 질문이 대회 규정이 연도(판)에 따라 어떻게 달라졌는지, 즉 새로 생기거나 바뀌거나 없어진 내용을 묻는지 판단하세요.
+한 해의 규정 내용을 묻는 질문, 차량 설계나 부품을 바꿔도 되는지 묻는 질문, 종목끼리 규정을 비교하는 질문은 해당하지 않습니다.
+JSON으로만 답하세요: {{"compares_years": true}} 또는 {{"compares_years": false}}
+
+{question}"""
+    text = await _generate_utility(
+        "Year-comparison check",
+        prompt,
+        max_output_tokens=RULE_CHANGE_MAX_OUTPUT_TOKENS,
+        thinking_level=REWRITE_THINKING_LEVEL,
+        timeout_s=RULE_CHANGE_TIMEOUT_S,
+        response_mime_type="application/json",
+    )
+    if text is None:
+        return False
+    try:
+        answer = json.loads(text)
+    except json.JSONDecodeError as exc:
+        logger.warning("Year-comparison check returned unparsable JSON: %s", exc)
+        return False
+    return isinstance(answer, dict) and answer.get("compares_years") is True
+
+
 def _question_needs_clarification(query: str) -> bool:
     normalized = re.sub(r"\s+", " ", query.strip())
     if len(normalized) < 4:
@@ -1311,6 +1387,7 @@ def _build_prompt(
     sources: list[dict],
     search_query: str | None = None,
     retrieval_status: str = "ok",
+    compare_rule_years: bool = False,
 ) -> str:
     """Build the user prompt with search context."""
     if sources:
@@ -1340,6 +1417,17 @@ def _build_prompt(
         prompt += (
             "(서로 다른 종목의 자료가 검색되었습니다. 이를 하나의 규정처럼 합치지 말고 "
             "종목별 공통점과 차이를 명시하세요. 허용 여부가 달라지면 먼저 종목을 확인하세요.)\n"
+        )
+    if compare_rule_years:
+        prompt += (
+            "(규정이 연도에 따라 달라진 점을 묻는 질문입니다. 연도별 규정 문서에서 같은 사항을 다루는 "
+            "조항끼리 대조해 새로 생긴 것, 수치·조건이 바뀐 것, 없어진 것을 나눠 쓰고, 항목마다 두 연도의 "
+            "조항 번호를 함께 적으세요. 조항 번호·표현·문서 체계만 바뀐 것은 내용 변경과 구분하세요. "
+            "`[2028년 도입]`처럼 뒤 연도부터 시행되는 예고 조항은 그 연도의 변경과 따로 적으세요. "
+            "근거에는 관련 장 전체가 들어 있으니 질문이 묻는 사항에 해당하는 조항만 비교하세요. "
+            "한쪽 연도의 문서에만 있는 내용은 다른 연도의 다른 조항에 있을 수 있으니 '없어졌다', "
+            "'새로 생겼다'고 단정하지 말고 비교한 조항에는 없다고 쓰세요. 비교할 연도의 규정 문서가 "
+            "검색되지 않았으면 비교할 수 없다고 밝히세요.)\n"
         )
     if _question_needs_clarification(query):
         prompt += "(질문이 불완전합니다. 추측해서 길게 답하지 말고 가장 중요한 확인 질문 하나만 하세요.)\n"
@@ -1708,9 +1796,10 @@ async def _stream_anthropic(
     sources: list[dict],
     history: list[dict] | None = None,
     search_query: str | None = None,
+    compare_rule_years: bool = False,
 ) -> AsyncIterator[str]:
     """Stream from Anthropic and yield SSE events (token / usage)."""
-    user_prompt = _build_prompt(query, sources, search_query)
+    user_prompt = _build_prompt(query, sources, search_query, compare_rule_years=compare_rule_years)
 
     # Build messages in Anthropic format
     messages = []
@@ -2069,17 +2158,51 @@ def _rerank_excerpt(source: dict) -> str:
     return content[:1000]
 
 
+def _is_aark(source: dict) -> bool:
+    return source.get("source_type") == "aark" or source.get("collection") == "kb"
+
+
+def _unanswered_aark(source: dict) -> bool:
+    """An AARK item that repeats a question without an answer."""
+    return _is_aark(source) and (
+        str(source.get("confidence") or "") == "미해결" or "답변 없음" in str(source.get("content") or "")
+    )
+
+
 def _aark_evidence_penalty(source: dict) -> float:
     """Return a penalty while keeping every AARK confidence searchable."""
-    if source.get("source_type") != "aark" and source.get("collection") != "kb":
+    if not _is_aark(source):
         return 0.0
-    confidence = str(source.get("confidence") or "")
-    content = str(source.get("content") or "")
-    if confidence == "미해결" or "답변 없음" in content:
+    if _unanswered_aark(source):
         return 2.0
-    if confidence == "단일제보":
+    if str(source.get("confidence") or "") == "단일제보":
         return 0.5
     return 0.0
+
+
+def _vector_then_rerank(scored: list[dict], limit: int) -> list[dict]:
+    """The vector order's top RERANK_VECTOR_KEEP, then the reranker's best of the rest.
+
+    ``scored`` is in vector order and carries ``rerank_score``.  Unanswered
+    AARK items do not get a fixed place.  The result is in rerank order.
+    """
+    position = {id(item): index for index, item in enumerate(scored)}
+    kept = [item for item in scored if not _unanswered_aark(item)][: min(RERANK_VECTOR_KEEP, limit)]
+    taken = {id(item) for item in kept}
+    rest = sorted(
+        (item for item in scored if id(item) not in taken and item["rerank_score"] >= RERANK_MIN_SCORE),
+        key=lambda item: (-item["rerank_score"], position[id(item)]),
+    )
+    for item in rest[: max(0, limit - len(kept))]:
+        kept.append(item)
+        taken.add(id(item))
+    for item in scored:
+        if len(kept) >= min(RERANK_MIN_KEEP, limit):
+            break
+        if id(item) not in taken:
+            kept.append(item)
+            taken.add(id(item))
+    return sorted(kept, key=lambda item: (-item["rerank_score"], position[id(item)]))
 
 
 def _candidate_source_group(source: dict) -> str:
@@ -2089,7 +2212,7 @@ def _candidate_source_group(source: dict) -> str:
         return "qna"
     if collection == "kb" or source_type == "aark":
         return "aark"
-    if collection == "rules" or collection.startswith("rules-") or source_type == "rules":
+    if collection.startswith("rules-") or source_type == "rules":
         return "rules"
     return "other"
 
@@ -2122,11 +2245,292 @@ def _balance_candidate_pool(sources: list[dict], limit: int) -> list[dict]:
     return selected
 
 
+def _with_each_rule_year(scored: list[dict], kept: list[dict], limit: int) -> list[dict]:
+    """Keep the best-scored rule hit of every year among the candidates.
+
+    A question about what changed in 2027 does not ask about 2026, so the
+    reranker scored every 2026 clause below the floor and the answer had
+    nothing to compare against.  ``scored`` is in rerank order.
+    """
+    present = {item.get("year") for item in kept if _candidate_source_group(item) == "rules"}
+    extra: list[dict] = []
+    for item in scored:
+        year = item.get("year")
+        if _candidate_source_group(item) != "rules" or not year or year in present:
+            continue
+        extra.append(item)
+        present.add(year)
+    if not extra:
+        return kept
+    return kept[: max(0, limit - len(extra))] + extra
+
+
+def _join_section_chunks(contents: list[str]) -> str:
+    """Join the chunks of one section, dropping the heading lines each chunk repeats."""
+    if not contents:
+        return ""
+    head = contents[0].splitlines()
+    parts = [contents[0]]
+    for content in contents[1:]:
+        lines = content.splitlines()
+        repeated = 0
+        while repeated < min(len(lines), len(head)) and lines[repeated] == head[repeated]:
+            repeated += 1
+        parts.append("\n".join(lines[repeated:]))
+    return "\n".join(part for part in parts if part)
+
+
+def _rule_section(source: dict) -> str:
+    """The whole section ``source`` belongs to, its chunks joined in order."""
+    collection = COLLECTIONS.get(source["collection"], source["collection"])
+    points = _qdrant.retrieve(
+        collection_name=collection,
+        ids=[point_id(source["post_id"], index) for index in range(RULE_SECTION_MAX_CHUNKS)],
+        with_payload=["chunk_index", "content"],
+        with_vectors=False,
+    )
+    payloads = sorted((point.payload or {} for point in points), key=lambda item: item.get("chunk_index", 0))
+    if len(payloads) >= RULE_SECTION_MAX_CHUNKS:
+        logger.warning("Rule section %s may be cut at %d chunks", source["post_id"], RULE_SECTION_MAX_CHUNKS)
+    return _join_section_chunks([str(item.get("content") or "") for item in payloads])
+
+
+def _rule_counterpart(anchor_section: str, year: str, collections: list[str]) -> dict | None:
+    """The chunk of ``year`` closest to the anchor's whole section.
+
+    The question names what changed, not what the earlier rule said, so the
+    reranker's pick of the earlier year wavered between runs (2026 제65조 축전지
+    박스 one time, 제67조 정비 및 충전 the next).  The same subject a year apart
+    reads alike, but one chunk is not enough: the first chunk of 2027 EF 5.5
+    found 2026 제46조 구성요소, while the whole section finds 제65조.
+    """
+    vector = _model.encode(anchor_section).tolist()
+    best: dict | None = None
+    for collection in collections:
+        for hit in _search_collection(vector, collection, 1, 0.0, None):
+            if hit.get("year") == year and hit.get("post_id") is not None:
+                if best is None or hit["score"] > best["score"]:
+                    best = hit
+    return best
+
+
+def _natural_key(value: Any) -> list[tuple[int, Any]]:
+    """Sort key that puts EF 5.10 after EF 5.9 and 제9조 before 제10조."""
+    return [(0, int(part)) if part.isdigit() else (1, part) for part in re.split(r"(\d+)", str(value or ""))]
+
+
+def _rule_chapter(collection_key: str, chapter: str) -> list | None:
+    """Every chunk of ``chapter`` in a rule collection, with its vector.
+
+    None when the chapter has more than RULE_CHAPTER_MAX_CHUNKS chunks.
+    """
+    collection = COLLECTIONS.get(collection_key, collection_key)
+    in_chapter = models.Filter(must=[models.FieldCondition(key="chapter", match=models.MatchValue(value=chapter))])
+    points: list = []
+    offset = None
+    while True:
+        batch, offset = _qdrant.scroll(
+            collection_name=collection,
+            scroll_filter=in_chapter,
+            limit=RULE_CHAPTER_MAX_CHUNKS + 1,
+            offset=offset,
+            with_payload=["id", "section_num", "chunk_index", "content"],
+            with_vectors=True,
+        )
+        points.extend(batch)
+        if len(points) > RULE_CHAPTER_MAX_CHUNKS:
+            logger.warning("Rule chapter %s has more than %d chunks", chapter, RULE_CHAPTER_MAX_CHUNKS)
+            return None
+        if offset is None:
+            return points
+
+
+def _chapter_text(points: list) -> str:
+    """The chapter's sections in rulebook order, each joined from its chunks."""
+    sections: dict[Any, list[dict]] = {}
+    for point in points:
+        payload = point.payload or {}
+        sections.setdefault(payload.get("id"), []).append(payload)
+    ordered = sorted(
+        sections.values(),
+        key=lambda chunks: (_natural_key(chunks[0].get("section_num")), _natural_key(chunks[0].get("id"))),
+    )
+    return "\n\n".join(
+        _join_section_chunks([
+            str(chunk.get("content") or "")
+            for chunk in sorted(chunks, key=lambda item: item.get("chunk_index", 0))
+        ])
+        for chunks in ordered
+    )
+
+
+def _point_vector(point) -> list[float] | None:
+    vector = point.vector
+    if isinstance(vector, dict):
+        vector = vector.get("dense")
+    return vector
+
+
+def _moved_rule_chunks(points: list, chapter: str, collections: list[str]) -> list[dict]:
+    """Chunks outside ``chapter`` of another year that closely match a chunk of ``points``.
+
+    ``points`` is one year's chapter; ``chapter`` and ``collections`` are the
+    other year's.  A clause that moved to another chapter would otherwise be
+    reported as removed.
+    """
+    outside = models.Filter(must_not=[models.FieldCondition(key="chapter", match=models.MatchValue(value=chapter))])
+    jobs = [
+        (vector, collection)
+        for vector in (_point_vector(point) for point in points)
+        if vector is not None
+        for collection in collections
+    ]
+    if not jobs:
+        return []
+    with ThreadPoolExecutor(max_workers=min(8, len(jobs))) as executor:
+        results = list(executor.map(lambda job: _search_collection(job[0], job[1], 1, RULE_MOVED_MIN_SCORE, outside), jobs))
+    best: dict[tuple, dict] = {}
+    for hits in results:
+        for hit in hits:
+            key = (hit.get("collection"), hit.get("post_id"), hit.get("content"))
+            if hit.get("score", 0) >= RULE_MOVED_MIN_SCORE and (key not in best or hit["score"] > best[key]["score"]):
+                best[key] = hit
+    return sorted(best.values(), key=lambda hit: hit["score"], reverse=True)[:RULE_MOVED_MAX_CHUNKS]
+
+
+def _expand_rule_chapters(sources: list[dict]) -> list[dict]:
+    """Put the same chapter of every rule year into the evidence, whole.
+
+    Only for a question about changes between years, and only when the
+    sources hold rules of two or more years.  The anchor is the rule section
+    whose hits add up to the highest rerank score: one chunk's rank is not
+    enough, since Flash-Lite gave 2027 CF 5.2 하이브리드 저장 컨테이너 the same 8
+    as each of two EF 5.5 축전지 chunks for a question about 축전지 박스.  Every
+    other year is represented by its section closest to the anchor's section
+    (``_rule_counterpart``), searched in the collections that year's hits
+    came from.  Each year then contributes the whole chapter of its section;
+    a section whose chapter is unknown, too long or not fetched contributes
+    itself.  With only part of the evidence the answer called a clause that
+    was merely not retrieved new or removed.  Chunks of another chapter of
+    the other year that closely match a chunk of a year's chapter are added
+    too (``_moved_rule_chunks``).
+
+    The anchor year's evidence takes the place of the anchor's first chunk,
+    another year's that of the year's first rule hit; other chunks of an
+    expanded chapter or section are dropped.
+    """
+    rules = [
+        source
+        for source in sources
+        if _candidate_source_group(source) == "rules" and source.get("year") and source.get("post_id") is not None
+    ]
+    firsts: dict[str, dict] = {}
+    weights: dict[tuple, float] = {}
+    for source in rules:
+        firsts.setdefault(source["year"], source)
+        key = (source.get("collection"), source["post_id"])
+        weights[key] = weights.get(key, 0.0) + float(source.get("rerank_score", 1.0))
+    if len(firsts) < 2:
+        return sources
+
+    # max() keeps the first of equal weights, i.e. the better-ranked section.
+    anchor_key = max(weights, key=lambda key: weights[key])
+    anchor = next(source for source in rules if (source.get("collection"), source["post_id"]) == anchor_key)
+    try:
+        anchor_section = _rule_section(anchor)
+    except Exception as exc:
+        logger.warning("Fetching rule section %s failed: %s", anchor["post_id"], exc)
+        return sources
+    if not anchor_section:
+        return sources
+
+    year_collections = {
+        year: sorted({
+            COLLECTIONS.get(source["collection"], source["collection"])
+            for source in sources
+            if _candidate_source_group(source) == "rules" and source.get("year") == year
+        })
+        for year in firsts
+    }
+    picks: dict[str, tuple[dict, dict]] = {anchor["year"]: (anchor, anchor)}
+    for year, first in firsts.items():
+        if year == anchor["year"]:
+            continue
+        try:
+            target = _rule_counterpart(anchor_section, year, year_collections[year]) or first
+        except Exception as exc:
+            logger.warning("Finding the %s counterpart of %s failed: %s", year, anchor["post_id"], exc)
+            target = first
+        picks[year] = (first, target)
+
+    # year -> (the source it replaces, the source it is, its content, its chapter, the chapter's points)
+    evidence: dict[str, tuple[dict, dict, str, str | None, list | None]] = {}
+    for year, (slot, target) in picks.items():
+        chapter = target.get("chapter")
+        points = None
+        if chapter:
+            try:
+                points = _rule_chapter(target["collection"], chapter)
+            except Exception as exc:
+                logger.warning("Fetching rule chapter %s failed: %s", chapter, exc)
+        if points:
+            content = _chapter_text(points)
+        else:
+            chapter = None
+            try:
+                content = anchor_section if target is anchor else _rule_section(target)
+            except Exception as exc:
+                logger.warning("Fetching rule section %s failed: %s", target["post_id"], exc)
+                content = ""
+        if content:
+            evidence[year] = (slot, target, content, chapter, points)
+
+    moved: list[dict] = []
+    for year, (_slot, _target, _content, chapter, points) in evidence.items():
+        if not points:
+            continue
+        for other, (_s, other_target, _c, other_chapter, other_points) in evidence.items():
+            if other == year or not other_chapter or not other_points:
+                continue
+            try:
+                moved.extend(_moved_rule_chunks(points, other_chapter, year_collections[other]))
+            except Exception as exc:
+                logger.warning("Searching %s for clauses moved out of %s failed: %s", other, chapter, exc)
+
+    replace = {
+        id(slot): {**target, "content": content, "section_expanded": True, "chapter_expanded": bool(chapter)}
+        for slot, target, content, chapter, _points in evidence.values()
+    }
+    chapters = {(target.get("collection"), chapter) for _s, target, _c, chapter, _p in evidence.values() if chapter}
+    sections = {(target.get("collection"), target.get("post_id")) for _s, target, _c, chapter, _p in evidence.values()}
+
+    def covered(source: dict) -> bool:
+        return (source.get("collection"), source.get("chapter")) in chapters or (
+            source.get("collection"),
+            source.get("post_id"),
+        ) in sections
+
+    expanded: list[dict] = []
+    for source in sources:
+        if id(source) in replace:
+            expanded.append(replace[id(source)])
+        elif not covered(source):
+            expanded.append(source)
+    seen = {(source.get("collection"), source.get("post_id"), source.get("content")) for source in expanded}
+    for hit in moved:
+        key = (hit.get("collection"), hit.get("post_id"), hit.get("content"))
+        if key not in seen and not covered(hit):
+            expanded.append(hit)
+            seen.add(key)
+    return expanded
+
+
 async def _rerank_results(
     query: str,
     sources: list[dict],
     limit: int = 7,
     search_query: str | None = None,
+    compare_rule_years: bool = False,
 ) -> list[dict]:
     """Re-rank search results using LLM-based relevance scoring.
 
@@ -2134,8 +2538,15 @@ async def _rerank_results(
     reranker sees it next to the user's words, because "바하는?" alone does
     not say what is being asked about.
 
+    For an ordinary question the vector order's top RERANK_VECTOR_KEEP stay
+    whatever their score, and the reranker fills the rest
+    (``_vector_then_rerank``).
+
     On any failure the vector order is kept.  A successful rerank marks every
-    returned item with ``rerank_score``.
+    returned item with ``rerank_score``.  For a question about changes
+    between years the reranker is told that the other year's clauses are
+    evidence too, and each year keeps its best hit.  The caller decides that
+    (``compare_rule_years``) with ``_judge_rule_change``.
     """
     if not sources or len(sources) <= 1:
         return sources[:limit]
@@ -2149,10 +2560,16 @@ async def _rerank_results(
     if search_query and search_query != query:
         question += f"\n(대화 맥락을 반영한 검색어: {search_query})"
 
+    year_rule = (
+        "이 질문은 규정이 연도에 따라 어떻게 달라졌는지 묻습니다. 같은 사항을 다루는 다른 연도의 규정 조항도 "
+        "비교에 꼭 필요하므로, 질문에 적힌 연도의 문서가 아니어도 같은 사항이면 높게 평가하세요.\n"
+        if compare_rule_years
+        else ""
+    )
     prompt = f"""다음 검색 결과가 사용자의 질문에 직접 답하는 정도를 0-10점으로 평가하세요.
 문서 종류나 명목상 권위는 점수에 반영하지 마세요. 단어만 겹치고 종목·부품·조건이 다르면 낮게 평가하세요.
 AARK의 `미해결` 또는 `답변 없음` 자료가 질문을 반복할 뿐 직접 답하지 않으면 낮게 평가하세요.
-JSON 배열로만 응답하세요: [{{"index": 0, "score": 8}}, ...]
+{year_rule}JSON 배열로만 응답하세요: [{{"index": 0, "score": 8}}, ...]
 
 {question}
 
@@ -2192,13 +2609,18 @@ JSON 배열로만 응답하세요: [{{"index": 0, "score": 8}}, ...]
         item = dict(s)
         item["rerank_score"] = max(0.0, score_map.get(i, 0) - _aark_evidence_penalty(s))
         scored.append(item)
+    if not compare_rule_years:
+        return _vector_then_rerank(scored, limit)
     scored.sort(key=lambda x: (x["rerank_score"], x.get("score", 0)), reverse=True)
     kept = [item for item in scored if item["rerank_score"] >= RERANK_MIN_SCORE]
     if len(kept) < RERANK_MIN_KEEP:
         # 재순위 모델이 전부를 낮게 매기면 근거가 0개가 된다.  관련 없는 문서는 인용하지
         # 말라는 규칙이 프롬프트에 있으므로, 비워 두는 것보다 상위 몇 개를 남기는 편이 안전하다.
         kept = scored[: min(RERANK_MIN_KEEP, len(scored))]
-    return kept[:limit]
+    kept = kept[:limit]
+    if compare_rule_years:
+        kept = _with_each_rule_year(scored, kept, limit)
+    return kept
 
 
 async def search_and_stream(
@@ -2335,7 +2757,16 @@ async def search_and_stream(
     retrieval_ms = round((time.monotonic() - retrieval_started) * 1000)
     rerank_started = time.monotonic()
     candidate_count = len(sources)
-    sources = await _rerank_results(query, sources, limit, search_query if rewritten else None)
+    # 연도 비교인지는 Flash-Lite 가 질문을 읽고 정한다.  후보에 두 해 이상의 규정이 없으면
+    # 비교할 게 없으므로 묻지 않는다.
+    compare_rule_years = len(_rule_years(sources)) >= 2 and await _judge_rule_change(
+        query, search_query if rewritten else None
+    )
+    sources = await _rerank_results(
+        query, sources, limit, search_query if rewritten else None, compare_rule_years=compare_rule_years
+    )
+    if compare_rule_years:
+        sources = await loop.run_in_executor(None, _expand_rule_chapters, sources)
     rerank_ms = round((time.monotonic() - rerank_started) * 1000)
     # 후보가 0~1개면 재순위를 부르지 않는다.  실패(false)와 구분해 null 로 둔다.
     reranked = any("rerank_score" in source for source in sources) if candidate_count > 1 else None
@@ -2347,6 +2778,7 @@ async def search_and_stream(
         "retrieval_ms": retrieval_ms,
         "rerank_ms": rerank_ms,
         "reranked": reranked,
+        "compare_rule_years": compare_rule_years,
         "result_count": len(sources),
     }
     yield f"event: retrieval\ndata: {json.dumps(retrieval_event, ensure_ascii=False)}\n\n"
@@ -2377,6 +2809,7 @@ async def search_and_stream(
             sources,
             search_query if rewritten else None,
             retrieval_meta.get("status", "ok"),
+            compare_rule_years=compare_rule_years,
         )
         contents = []
         for msg in compressed or []:
@@ -2441,7 +2874,10 @@ async def search_and_stream(
         else:
             emitted_text = False
             should_fallback = False
-            async for event in _stream_anthropic(model, model_config, query, sources, compressed, search_query if rewritten else None):
+            async for event in _stream_anthropic(
+                model, model_config, query, sources, compressed, search_query if rewritten else None,
+                compare_rule_years=compare_rule_years,
+            ):
                 if event.startswith("event: token"):
                     emitted_text = True
                 if event.startswith("event: error") and not emitted_text and is_model_available(FALLBACK_MODEL_KEY):
@@ -2461,6 +2897,7 @@ async def search_and_stream(
                     sources,
                     search_query if rewritten else None,
                     retrieval_meta.get("status", "ok"),
+                    compare_rule_years=compare_rule_years,
                 )
                 contents = []
                 for msg in compressed or []:

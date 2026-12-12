@@ -4,9 +4,9 @@ These are the contract between the ingestion pipeline (``src/*_chunker.py`` ->
 ``src/uploader.py``) and retrieval (``src/chat.py``, ``mcp_server.py``).
 Declaring them here keeps the schema next to the code instead of only in prose.
 
-Discrimination order matters at retrieval time: the knowledge base payload also
-carries ``chapter``, so ``source_type`` must be checked *before* falling back to
-the ``title`` / ``chapter`` duck-typing used for the older two sources.
+Discrimination order matters at retrieval time: the knowledge base and rules
+payloads carry ``source_type``, and the Q&A payload has none, so ``source_type``
+must be checked *before* falling back to ``title`` for Q&A.
 """
 
 from __future__ import annotations
@@ -48,12 +48,30 @@ class QnaPayload(BasePayload):
 
 
 class RulesPayload(BasePayload):
-    """``ksae-formula-rules`` — competition rulebook. Discriminated by ``chapter``."""
+    """``ksae-rules-*`` — competition rulebooks. Discriminated by ``source_type == "rules"``.
 
+    J_rule PDFs: one collection per competition × document type × year
+    (``src/rules_registry.py``), fields ``RULES_2026_PAYLOAD_FIELDS`` in ``main.py``.
+    fsk-rules rulebook: one collection per year (``src/fsk_rules_chunker.py``),
+    fields ``RULES_FSK_PAYLOAD_FIELDS``; it is one document, so it has no
+    ``document_type``, and no J_rule post.
+    """
+
+    source_type: Literal["rules"]
+    source_version: str
+    source_post_id: NotRequired[str]    # KSAE J_rule post number
+    source_key: str
+    source_file: str
+    source_filename: NotRequired[str]
+    source_url: str
+    source_title: str
+    competition: str                    # rules_registry.COMPETITION_KEYS
+    document_type: NotRequired[str]     # rules_registry.DOCUMENT_TYPES
+    year: str
     chapter: str
     chapter_num: int | str
     section: str
-    section_num: NotRequired[int | str]
+    section_num: int | str
 
 
 class KbPayload(BasePayload):
