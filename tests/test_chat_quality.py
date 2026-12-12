@@ -14,10 +14,14 @@ from src import chat
 # 별칭은 Google 이 옮기면 예고 없이 다른 세대로 갈아탄다. 그래서 버전을 박는다.
 # 3.7-flash 와 3.5-flash 는 2026-12 에 각각 3.8-flash, 3.6-flash 로 돌려 답하고 있어서
 # 같은 모델을 두 번 시도하던 체인을 3.8 → 3.6 → 3.5-flash-lite 로 바꿨다.  2026-12-12 에
-# Gemini 4 Hydrogen 을 맨 앞에 더했다.
+# Gemini 4 Hydrogen 을 맨 앞에, 하루 20회짜리 3 Flash 를 Flash-Lite 앞에 더했다.
 def test_the_chain_pins_versions_instead_of_a_moving_alias():
     assert chat.MODEL_CHAIN == (
-        "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3-flash-preview",
+        "gemini-3.5-flash-lite",
     )
     for key in chat.MODEL_CHAIN:
         assert chat.MODEL_CONFIG[key]["model_id"] == key
@@ -29,7 +33,8 @@ def test_the_chain_pins_versions_instead_of_a_moving_alias():
 
 def test_chat_routing_and_credit_cost_are_fixed():
     assert chat.PRIMARY_MODEL_KEY == "gemini-4-hydrogen"
-    assert chat.UTILITY_MODEL_KEY == "gemini-3.8-flash"
+    # 보조 호출은 하루 500회인 Flash-Lite 만 쓴다.  하루 20회짜리는 답변 몫이다.
+    assert chat.UTILITY_MODEL_CHAIN == ("gemini-3.5-flash-lite",)
     # Hydrogen 은 thinking_level "minimal" 을 400 으로 거절한다.
     assert chat.MODEL_CONFIG["gemini-4-hydrogen"]["lowest_thinking_level"] == "low"
     assert chat.ROUTING_MODEL_KEYS == chat.MODEL_CHAIN
@@ -821,12 +826,13 @@ def test_rewrite_uses_minimal_thinking_and_a_larger_budget(monkeypatch):
     config = calls[0]["config"]
     assert config.max_output_tokens == chat.REWRITE_MAX_OUTPUT_TOKENS
     assert config.http_options.timeout == chat.REWRITE_TIMEOUT_S * 1000
-    # 3.8-flash 는 minimal 을 400 으로 거절해서 그 모델에는 low 를 보낸다.
-    assert calls[0]["model"] == "gemini-3.8-flash"
-    assert config.thinking_config.thinking_level.name == "LOW"
+    assert calls[0]["model"] == "gemini-3.5-flash-lite"
+    assert config.thinking_config.thinking_level.name == "MINIMAL"
 
 
 def test_minimal_thinking_is_kept_for_models_that_accept_it(monkeypatch):
+    # 3.8-flash 는 minimal 을 400 으로 거절해서 그 모델에는 low 를 보낸다.
+    monkeypatch.setattr(chat, "UTILITY_MODEL_CHAIN", ("gemini-3.8-flash", "gemini-3.5-flash-lite"))
     calls = []
     _fake_gemini(monkeypatch, RuntimeError("503"), _fake_response("ok"), calls=calls)
 
@@ -841,6 +847,7 @@ def test_minimal_thinking_is_kept_for_models_that_accept_it(monkeypatch):
 
 
 def test_utility_call_moves_to_the_next_model_on_failure(monkeypatch):
+    monkeypatch.setattr(chat, "UTILITY_MODEL_CHAIN", ("gemini-3.8-flash", "gemini-3.5-flash-lite"))
     calls = []
     _fake_gemini(
         monkeypatch,

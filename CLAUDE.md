@@ -51,9 +51,11 @@ python bench/answer_eval.py --n 20 --since 2022-01-01 --out bench/output/eval.js
 ### Model Routing
 
 - 사용자 모델 선택은 없다. 서버가 **한 세대씩 내려가며** 시도한다:
-  `gemini-4-hydrogen` → `gemini-3.8-flash` → `gemini-3.6-flash` → `gemini-3.5-flash-lite`
-  (`src/chat.py`의 `MODEL_CHAIN`). Hydrogen 은 2026-12-12 에 맨 앞에 더했다 — 그날 3.8 은 503,
-  3.6 은 무료 티어 일일 한도(20회) 초과였다. 무료 티어에서 먼저 닿는 한도는 모델별 일일 요청 수다
+  `gemini-4-hydrogen` → `gemini-3.8-flash` → `gemini-3.6-flash` → `gemini-3-flash-preview` →
+  `gemini-3.5-flash-lite` (`src/chat.py`의 `MODEL_CHAIN`). Hydrogen 은 2026-12-12 에 맨 앞에
+  더했다 — 그날 3.8 은 503, 3.6 은 무료 티어 일일 한도(20회) 초과였다. 무료 티어에서 먼저 닿는
+  한도는 모델별 일일 요청 수다(Hydrogen·3.8·3.6·3 Flash 하루 20회, 3.5 Flash-Lite 500회). 분당 입력
+  토큰은 1%도 쓰지 않는다. 그래서 같은 날 하루 20회짜리 3 Flash 를 Flash-Lite 앞에 더했다
 - **버전을 박아도 Google 이 다른 모델로 돌려 답할 수 있다.** 2026-12 에 `gemini-3.7-flash`는
   3.8-flash 로, `gemini-3.5-flash`는 3.6-flash 로 답하고 있었다(응답의 `model_version`). 예전
   체인 3.7 → 3.6 → 3.5 는 실제로는 3.8 → 3.6 → 3.6 이라 마지막 단계가 같은 모델을 다시
@@ -85,7 +87,10 @@ python bench/answer_eval.py --n 20 --since 2022-01-01 --out bench/output/eval.js
   끊겼습니다"). 보이는 글자 없이 끝나면 오류로 보고 다음 모델로 간다. 답변 상한은
   `ANSWER_MAX_OUTPUT_TOKENS`(16384) — **생각 토큰도 이 상한에 포함된다**
 - **보조 호출(재작성·재순위)은 `_generate_utility()`** 를 거친다. `UTILITY_MODEL_CHAIN`
-  (3.8-flash → 3.5-flash-lite)을 짧은 기한으로 내려가고, STOP 이 아닌 응답은 버린다.
+  (3.5-flash-lite 하나)을 짧은 기한으로 부르고, STOP 이 아닌 응답은 버린다. 예전에는 3.8-flash 가
+  먼저라 질문마다 그 모델의 하루 20회를 한두 번씩 써서 답변 몫이 줄었다. Gemini Decision 1(하루
+  1만 회)로 재순위를 옮기는 것도 재 봤지만(2026-12-12, Q&A 29문항) 원래 답변 글이 상위 7개에 드는
+  비율이 0.79 로 벡터 순서(0.90)·Flash-Lite(0.85)보다 낮았다.
   예전 상한(재작성 150, 재순위 700 토큰)은 생각 토큰에 다 먹혀서 **재순위는 80번 중 한 번도
   성공하지 못했고**(JSON 이 잘려 벡터 순서로 대체), 재작성은 "User: 바하는? (" 같은 조각을
   검색어로 썼다. 3.8-flash 는 `thinking_level="minimal"`을 400 으로 거절하므로

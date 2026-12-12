@@ -63,11 +63,23 @@ PROMPT_VERSION = "2026-12-quality-v5"
 # 맨 앞은 Gemini 4 Hydrogen 이다.  Google 이 3.8 Flash 의 후속 기본 모델로 내놓았고
 # 단가는 3.8 Flash 의 2027 단가와 같다.  2026-12-12 에 3.8 Flash 는 503(high demand),
 # 3.6 Flash 는 무료 티어 일일 한도 20회 초과(429)였는데 Hydrogen 은 같은 키로 답했다.
-MODEL_CHAIN = ("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite")
+#
+# 무료 티어에서 먼저 닿는 한도는 모델별 일일 요청 수다(2026-12-12 AI Studio): Hydrogen·3.8·3.6·
+# 3 Flash 는 하루 20회, 3.5 Flash-Lite 는 500회.  분당 입력 토큰(25만)은 1%도 쓰지 않았다.  그래서
+# 하루 20회짜리는 답변에만 쓰고, 그 넷을 다 쓰면 Flash-Lite 로 간다.  3 Flash 는 preview 지만
+# 2026-12-12 에 다른 모델로 돌리지 않고 자기 이름으로 답했다.
+MODEL_CHAIN = (
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash-lite",
+)
 PRIMARY_MODEL_KEY = MODEL_CHAIN[0]
-# 질문 재작성·재순위 같은 짧은 보조 호출.  본 답변과 같은 Flash 가 막히면 Flash-Lite 로 넘긴다.
-# Hydrogen 은 "ping" 한 번에 16초가 걸려(2026-12-12) 10·25초 기한의 보조 호출에는 아직 쓰지 않는다.
-UTILITY_MODEL_CHAIN = ("gemini-3.8-flash", "gemini-3.5-flash-lite")
+# 질문 재작성·재순위 같은 짧은 보조 호출.  예전에는 3.8 Flash 가 먼저라 질문마다 그 하루 20회를
+# 한두 번씩 써서 답변 몫이 줄었다.  하루 500회인 Flash-Lite 만 쓴다.  Gemini Decision 1(하루 1만 회)로
+# 재순위를 옮기는 것도 재 봤지만 Q&A 벤치에서 벡터 순서보다 나빴다(CLAUDE.md Model Routing).
+UTILITY_MODEL_CHAIN = ("gemini-3.5-flash-lite",)
 UTILITY_MODEL_KEY = UTILITY_MODEL_CHAIN[0]
 ROUTING_MODEL_KEYS = MODEL_CHAIN
 # 도달할 수 없는 Anthropic 분기만 아직 이 이름을 참조한다.  라우팅은 MODEL_CHAIN 이 한다.
@@ -287,6 +299,15 @@ MODEL_CONFIG = {
         "credits": 1,
         "thinking_level": "high",
         "pricing": {"input": 1.50, "output": 7.50, "thinking": 7.50},
+    },
+    # 모델 페이지 가격(2026-12-12 확인): $0.50/$3.00.
+    "gemini-3-flash-preview": {
+        "provider": "gemini",
+        "model_id": "gemini-3-flash-preview",
+        "label": "Gemini 3 Flash",
+        "credits": 1,
+        "thinking_level": "high",
+        "pricing": {"input": 0.50, "output": 3.00, "thinking": 3.00},
     },
     "gemini-3.5-flash-lite": {
         "provider": "gemini",
