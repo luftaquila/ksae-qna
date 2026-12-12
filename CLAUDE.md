@@ -50,8 +50,10 @@ python bench/answer_eval.py --n 20 --since 2022-01-01 --out bench/output/eval.js
 
 ### Model Routing
 
-- 사용자 모델 선택은 없다. 서버가 **Flash 계열을 한 세대씩 내려가며** 시도한다:
-  `gemini-3.8-flash` → `gemini-3.6-flash` → `gemini-3.5-flash-lite` (`src/chat.py`의 `MODEL_CHAIN`)
+- 사용자 모델 선택은 없다. 서버가 **한 세대씩 내려가며** 시도한다:
+  `gemini-4-hydrogen` → `gemini-3.8-flash` → `gemini-3.6-flash` → `gemini-3.5-flash-lite`
+  (`src/chat.py`의 `MODEL_CHAIN`). Hydrogen 은 2026-12-12 에 맨 앞에 더했다 — 그날 3.8 은 503,
+  3.6 은 무료 티어 일일 한도(20회) 초과였다. 무료 티어에서 먼저 닿는 한도는 모델별 일일 요청 수다
 - **버전을 박아도 Google 이 다른 모델로 돌려 답할 수 있다.** 2026-12 에 `gemini-3.7-flash`는
   3.8-flash 로, `gemini-3.5-flash`는 3.6-flash 로 답하고 있었다(응답의 `model_version`). 예전
   체인 3.7 → 3.6 → 3.5 는 실제로는 3.8 → 3.6 → 3.6 이라 마지막 단계가 같은 모델을 다시

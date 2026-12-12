@@ -13,9 +13,12 @@ from src import chat
 
 # 별칭은 Google 이 옮기면 예고 없이 다른 세대로 갈아탄다. 그래서 버전을 박는다.
 # 3.7-flash 와 3.5-flash 는 2026-12 에 각각 3.8-flash, 3.6-flash 로 돌려 답하고 있어서
-# 같은 모델을 두 번 시도하던 체인을 3.8 → 3.6 → 3.5-flash-lite 로 바꿨다.
+# 같은 모델을 두 번 시도하던 체인을 3.8 → 3.6 → 3.5-flash-lite 로 바꿨다.  2026-12-12 에
+# Gemini 4 Hydrogen 을 맨 앞에 더했다.
 def test_the_chain_pins_versions_instead_of_a_moving_alias():
-    assert chat.MODEL_CHAIN == ("gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite")
+    assert chat.MODEL_CHAIN == (
+        "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"
+    )
     for key in chat.MODEL_CHAIN:
         assert chat.MODEL_CONFIG[key]["model_id"] == key
         assert "latest" not in chat.MODEL_CONFIG[key]["model_id"]
@@ -25,8 +28,10 @@ def test_the_chain_pins_versions_instead_of_a_moving_alias():
 
 
 def test_chat_routing_and_credit_cost_are_fixed():
-    assert chat.PRIMARY_MODEL_KEY == "gemini-3.8-flash"
+    assert chat.PRIMARY_MODEL_KEY == "gemini-4-hydrogen"
     assert chat.UTILITY_MODEL_KEY == "gemini-3.8-flash"
+    # Hydrogen 은 thinking_level "minimal" 을 400 으로 거절한다.
+    assert chat.MODEL_CONFIG["gemini-4-hydrogen"]["lowest_thinking_level"] == "low"
     assert chat.ROUTING_MODEL_KEYS == chat.MODEL_CHAIN
     assert all(chat.MODEL_CONFIG[key]["thinking_level"] == "high" for key in chat.MODEL_CHAIN)
     assert chat.CHAT_CREDIT_COST == 1
@@ -664,8 +669,8 @@ def test_the_chain_walks_down_one_generation_at_a_time(monkeypatch):
     events = _routing_harness(monkeypatch, fake_stream)
 
     assert [key for key, _ in called] == list(chat.MODEL_CHAIN)
-    # 두 번 내려갔으니 fallback 이벤트도 두 번.
-    assert len([e for e in events if e.startswith("event: fallback")]) == 2
+    # 내려간 횟수만큼 fallback 이벤트가 나간다.
+    assert len([e for e in events if e.startswith("event: fallback")]) == len(chat.MODEL_CHAIN) - 1
     # 중간 오류는 사용자에게 나가지 않는다 — 마지막 세대가 답을 냈다.
     assert not any(e.startswith("event: error") for e in events)
     assert any("마지막 세대 응답" in e for e in events)
@@ -1171,10 +1176,8 @@ def test_only_the_last_model_gets_the_long_first_text_deadline(monkeypatch):
 
     _routing_harness(monkeypatch, fake_stream)
 
-    assert deadlines == [
-        (chat.MODEL_CHAIN[0], None),
-        (chat.MODEL_CHAIN[1], None),
-        (chat.MODEL_CHAIN[2], chat.LAST_MODEL_FIRST_TOKEN_TIMEOUT_S),
+    assert deadlines == [(key, None) for key in chat.MODEL_CHAIN[:-1]] + [
+        (chat.MODEL_CHAIN[-1], chat.LAST_MODEL_FIRST_TOKEN_TIMEOUT_S)
     ]
 
 

@@ -60,9 +60,13 @@ PROMPT_VERSION = "2026-12-quality-v4"
 # 실제로 3.8 → 3.6 → 3.6 이었고, Flash 가 과부하면 셋이 같이 503 을 냈다.
 # 마지막 자리는 같은 Flash 가 아니라 Flash-Lite 다.  답의 질은 낮아도 오류보다 낫다.
 # 요청한 버전과 응답의 model_version 이 다르면 관리자 모델 화면에 표시된다.
-MODEL_CHAIN = ("gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite")
+# 맨 앞은 Gemini 4 Hydrogen 이다.  Google 이 3.8 Flash 의 후속 기본 모델로 내놓았고
+# 단가는 3.8 Flash 의 2027 단가와 같다.  2026-12-12 에 3.8 Flash 는 503(high demand),
+# 3.6 Flash 는 무료 티어 일일 한도 20회 초과(429)였는데 Hydrogen 은 같은 키로 답했다.
+MODEL_CHAIN = ("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite")
 PRIMARY_MODEL_KEY = MODEL_CHAIN[0]
 # 질문 재작성·재순위 같은 짧은 보조 호출.  본 답변과 같은 Flash 가 막히면 Flash-Lite 로 넘긴다.
+# Hydrogen 은 "ping" 한 번에 16초가 걸려(2026-12-12) 10·25초 기한의 보조 호출에는 아직 쓰지 않는다.
 UTILITY_MODEL_CHAIN = ("gemini-3.8-flash", "gemini-3.5-flash-lite")
 UTILITY_MODEL_KEY = UTILITY_MODEL_CHAIN[0]
 ROUTING_MODEL_KEYS = MODEL_CHAIN
@@ -249,6 +253,17 @@ _CACHE_MAX = 100
 MAX_CHUNKS_PER_POST = 2
 
 MODEL_CONFIG = {
+    # AI Studio 가격표(2026-12-12 확인): $1.50/$7.50, 1M 컨텍스트 전 구간 같은 단가.
+    "gemini-4-hydrogen": {
+        "provider": "gemini",
+        "model_id": "gemini-4-hydrogen",
+        "label": "Gemini 4 Hydrogen",
+        "credits": 1,
+        "thinking_level": "high",
+        # 2026-12-12 확인: thinking_level "minimal" 은 400 INVALID_ARGUMENT.
+        "lowest_thinking_level": "low",
+        "pricing": {"input": 1.50, "output": 7.50, "thinking": 7.50},
+    },
     # pricing 은 비용 표시용이다.  AI Studio 가격표(2026-12-11 확인): 3.8·3.6 Flash 는
     # 2026-12-31 까지 $0.75/$3.75, 2027-01-01 부터 $1.50/$7.50.  곧 적용될 값을 쓴다.
     # 3.5 Flash-Lite 는 $0.30/$2.50.
