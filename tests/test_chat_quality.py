@@ -877,29 +877,52 @@ def _sources(n):
     ]
 
 
-def test_rerank_keeps_a_floor_when_every_document_scores_low(monkeypatch):
-    scores = [{"index": i, "score": 0} for i in range(6)]
+def test_rerank_keeps_the_vector_top_when_every_document_scores_low(monkeypatch):
+    scores = [{"index": i, "score": 0} for i in range(8)]
     _fake_gemini(monkeypatch, _fake_response(json.dumps(scores)))
 
-    ranked = asyncio.run(chat._rerank_results("질문", _sources(6), 7))
+    ranked = asyncio.run(chat._rerank_results("질문", _sources(8), 7))
 
-    assert [s["source"] for s in ranked] == ["doc0", "doc1", "doc2"]
+    assert [s["source"] for s in ranked] == ["doc0", "doc1", "doc2", "doc3", "doc4"]
     assert all("rerank_score" in s for s in ranked)
 
 
-def test_rerank_filters_and_reorders_by_score(monkeypatch):
-    scores = [{"index": 0, "score": 2}, {"index": 1, "score": 9}, {"index": 2, "score": 6},
-              {"index": 3, "score": 4}, {"index": 4, "score": 1}]
+def test_rerank_fills_the_places_after_the_vector_top(monkeypatch):
+    # 재순위가 벡터 1위를 낮게 매겨도 남고, 벡터 9위·7위를 높게 매기면 남은 두 자리에 들어간다.
+    scores = [{"index": 0, "score": 1}, {"index": 1, "score": 6}, {"index": 2, "score": 5},
+              {"index": 3, "score": 4}, {"index": 4, "score": 3}, {"index": 5, "score": 2},
+              {"index": 6, "score": 7}, {"index": 7, "score": 0}, {"index": 8, "score": 9}]
     calls = []
     _fake_gemini(monkeypatch, _fake_response(json.dumps(scores)), calls=calls)
 
     ranked = asyncio.run(
-        chat._rerank_results("바하는?", _sources(5), 7, search_query="바하 방화벽 재질 규정")
+        chat._rerank_results("바하는?", _sources(9), 7, search_query="바하 방화벽 재질 규정")
     )
 
-    assert [s["source"] for s in ranked] == ["doc1", "doc2", "doc3"]
+    assert [s["source"] for s in ranked] == ["doc8", "doc6", "doc1", "doc2", "doc3", "doc4", "doc0"]
     assert "바하 방화벽 재질 규정" in calls[0]["contents"]
     assert calls[0]["config"].max_output_tokens == chat.RERANK_MAX_OUTPUT_TOKENS
+
+
+def test_rerank_additions_must_pass_the_floor(monkeypatch):
+    scores = [{"index": i, "score": 2} for i in range(9)]
+    _fake_gemini(monkeypatch, _fake_response(json.dumps(scores)))
+
+    ranked = asyncio.run(chat._rerank_results("질문", _sources(9), 7))
+
+    assert [s["source"] for s in ranked] == ["doc0", "doc1", "doc2", "doc3", "doc4"]
+
+
+def test_an_unanswered_aark_item_gets_no_fixed_place(monkeypatch):
+    sources = _sources(8)
+    sources[1] = {**sources[1], "collection": "kb", "source_type": "aark", "confidence": "미해결"}
+    scores = [{"index": i, "score": 5} for i in range(8)]
+    _fake_gemini(monkeypatch, _fake_response(json.dumps(scores)))
+
+    ranked = asyncio.run(chat._rerank_results("질문", sources, 7))
+
+    # doc1 은 고정 자리를 받지 못하고 감점(5-2=3)으로 남은 자리 경쟁에서 doc6·doc7(5)에 밀린다.
+    assert [s["source"] for s in ranked] == ["doc0", "doc2", "doc3", "doc4", "doc5", "doc6", "doc7"]
 
 
 def test_rerank_failure_keeps_vector_order_without_scores(monkeypatch):

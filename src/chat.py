@@ -99,6 +99,12 @@ RERANK_THINKING_LEVEL = "low"
 # 매기면 근거가 0개가 되므로 상위 RERANK_MIN_KEEP 개는 남긴다.
 RERANK_MIN_SCORE = 3
 RERANK_MIN_KEEP = 3
+# 일반 질문은 벡터 순서 상위 RERANK_VECTOR_KEEP 개를 재순위 점수와 상관없이 남기고, 남은 자리만
+# 재순위가 RERANK_MIN_SCORE 이상으로 매긴 후보로 채운다.  Q&A 글 29개를 질문으로 쓰고 그 글을
+# 정답으로 둔 벤치(후보 28개, 근거 7개)에서 원래 답변이 근거에 든 문항이 재순위 상위 7개는 25,
+# 벡터 상위 7개는 26, 벡터 5개 + 재순위 2개는 29였다(2026-12-12).  재순위는 벡터가 12~16위로 둔
+# 답을 1위로 올리고, 벡터 1~3위의 답을 9~15위로 내리기도 했다.  연도 비교 질문은 따로 다룬다.
+RERANK_VECTOR_KEEP = 5
 # 연도 간 규정 변경 질문은 연도마다 가장 관련 있는 절을 통째로 근거에 넣는다.  규정 컬렉션의
 # 절 하나는 많아야 11조각이었다(2026-12-12).  이보다 긴 절은 뒤가 잘린다.
 RULE_SECTION_MAX_CHUNKS = 16
@@ -2152,17 +2158,51 @@ def _rerank_excerpt(source: dict) -> str:
     return content[:1000]
 
 
+def _is_aark(source: dict) -> bool:
+    return source.get("source_type") == "aark" or source.get("collection") == "kb"
+
+
+def _unanswered_aark(source: dict) -> bool:
+    """An AARK item that repeats a question without an answer."""
+    return _is_aark(source) and (
+        str(source.get("confidence") or "") == "미해결" or "답변 없음" in str(source.get("content") or "")
+    )
+
+
 def _aark_evidence_penalty(source: dict) -> float:
     """Return a penalty while keeping every AARK confidence searchable."""
-    if source.get("source_type") != "aark" and source.get("collection") != "kb":
+    if not _is_aark(source):
         return 0.0
-    confidence = str(source.get("confidence") or "")
-    content = str(source.get("content") or "")
-    if confidence == "미해결" or "답변 없음" in content:
+    if _unanswered_aark(source):
         return 2.0
-    if confidence == "단일제보":
+    if str(source.get("confidence") or "") == "단일제보":
         return 0.5
     return 0.0
+
+
+def _vector_then_rerank(scored: list[dict], limit: int) -> list[dict]:
+    """The vector order's top RERANK_VECTOR_KEEP, then the reranker's best of the rest.
+
+    ``scored`` is in vector order and carries ``rerank_score``.  Unanswered
+    AARK items do not get a fixed place.  The result is in rerank order.
+    """
+    position = {id(item): index for index, item in enumerate(scored)}
+    kept = [item for item in scored if not _unanswered_aark(item)][: min(RERANK_VECTOR_KEEP, limit)]
+    taken = {id(item) for item in kept}
+    rest = sorted(
+        (item for item in scored if id(item) not in taken and item["rerank_score"] >= RERANK_MIN_SCORE),
+        key=lambda item: (-item["rerank_score"], position[id(item)]),
+    )
+    for item in rest[: max(0, limit - len(kept))]:
+        kept.append(item)
+        taken.add(id(item))
+    for item in scored:
+        if len(kept) >= min(RERANK_MIN_KEEP, limit):
+            break
+        if id(item) not in taken:
+            kept.append(item)
+            taken.add(id(item))
+    return sorted(kept, key=lambda item: (-item["rerank_score"], position[id(item)]))
 
 
 def _candidate_source_group(source: dict) -> str:
@@ -2498,6 +2538,10 @@ async def _rerank_results(
     reranker sees it next to the user's words, because "바하는?" alone does
     not say what is being asked about.
 
+    For an ordinary question the vector order's top RERANK_VECTOR_KEEP stay
+    whatever their score, and the reranker fills the rest
+    (``_vector_then_rerank``).
+
     On any failure the vector order is kept.  A successful rerank marks every
     returned item with ``rerank_score``.  For a question about changes
     between years the reranker is told that the other year's clauses are
@@ -2565,6 +2609,8 @@ AARK의 `미해결` 또는 `답변 없음` 자료가 질문을 반복할 뿐 직
         item = dict(s)
         item["rerank_score"] = max(0.0, score_map.get(i, 0) - _aark_evidence_penalty(s))
         scored.append(item)
+    if not compare_rule_years:
+        return _vector_then_rerank(scored, limit)
     scored.sort(key=lambda x: (x["rerank_score"], x.get("score", 0)), reverse=True)
     kept = [item for item in scored if item["rerank_score"] >= RERANK_MIN_SCORE]
     if len(kept) < RERANK_MIN_KEEP:
