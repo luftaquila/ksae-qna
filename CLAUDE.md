@@ -51,10 +51,16 @@ python bench/answer_eval.py --n 20 --since 2022-01-01 --out bench/output/eval.js
 ### Model Routing
 
 - 사용자 모델 선택은 없다. 서버가 **한 세대씩 내려가며** 시도한다:
-  `gemini-4-hydrogen` → `gemini-3.8-flash` → `gemini-3.6-flash` → `gemini-3-flash-preview` →
-  `gemini-3.5-flash-lite` (`src/chat.py`의 `MODEL_CHAIN`). Hydrogen 은 2026-12-12 에 맨 앞에
-  더했다 — 그날 3.8 은 503, 3.6 은 무료 티어 일일 한도(20회) 초과였다. 무료 티어에서 먼저 닿는
-  한도는 모델별 일일 요청 수다(Hydrogen·3.8·3.6·3 Flash 하루 20회, 3.5 Flash-Lite 500회). 분당 입력
+  `gemini-helium` → `gemini-4-hydrogen` → `gemini-3.8-flash` → `gemini-3.6-flash` →
+  `gemini-3-flash-preview` → `gemini-3.5-flash-lite` (`src/chat.py`의 `MODEL_CHAIN`).
+  Helium 은 Google 이 2026-12-18 에 Hydrogen 의 후속으로 내놓은 모델이라 2026-12-23 에 맨 앞에
+  더했다. 그날 같은 질문들을 물었을 때 Hydrogen 은 503·100초 무응답·첫 글자까지 73초가
+  섞였고, Helium 은 답한 11번의 첫 글자가 4.0~22.1초였다(503 도 섞였다). **Helium 도 low 로 쓴다** —
+  채점은 4문항 모두 high 와 같았고 첫 글자 중앙값이 4.3초 대 12.8초였다. 무료 티어 한도는 분당 5회,
+  하루 20회다(429 응답의 quotaValue).
+  Hydrogen 은 2026-12-12 에 맨 앞에 더했다 — 그날 3.8 은 503, 3.6 은 무료 티어 일일 한도(20회)
+  초과였다. 무료 티어에서 먼저 닿는
+  한도는 모델별 일일 요청 수다(Helium·Hydrogen·3.8·3.6·3 Flash 하루 20회, 3.5 Flash-Lite 500회). 분당 입력
   토큰은 1%도 쓰지 않는다. 그래서 같은 날 하루 20회짜리 3 Flash 를 Flash-Lite 앞에 더했다.
   **Hydrogen 은 생각 수준 low 로 쓴다.** high 는 첫 글자까지 43.3초로 `FIRST_TOKEN_TIMEOUT_S`(45초)에
   거의 닿아 그날 두 번 시간 초과로 다음 모델에 넘어갔다. low 는 16.5초였고 답은 거의 같았다(연도 비교
