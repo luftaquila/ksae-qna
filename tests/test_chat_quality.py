@@ -14,9 +14,11 @@ from src import chat
 # 별칭은 Google 이 옮기면 예고 없이 다른 세대로 갈아탄다. 그래서 버전을 박는다.
 # 3.7-flash 와 3.5-flash 는 2026-12 에 각각 3.8-flash, 3.6-flash 로 돌려 답하고 있어서
 # 같은 모델을 두 번 시도하던 체인을 3.8 → 3.6 → 3.5-flash-lite 로 바꿨다.  2026-12-12 에
-# Gemini 4 Hydrogen 을 맨 앞에, 하루 20회짜리 3 Flash 를 Flash-Lite 앞에 더했다.
+# Gemini 4 Hydrogen 을 맨 앞에, 하루 20회짜리 3 Flash 를 Flash-Lite 앞에 더했다.  2026-12-23 에
+# Hydrogen 의 후속인 Gemini Helium 을 맨 앞에 더했다.
 def test_the_chain_pins_versions_instead_of_a_moving_alias():
     assert chat.MODEL_CHAIN == (
+        "gemini-helium",
         "gemini-4-hydrogen",
         "gemini-3.8-flash",
         "gemini-3.6-flash",
@@ -32,7 +34,7 @@ def test_the_chain_pins_versions_instead_of_a_moving_alias():
 
 
 def test_chat_routing_and_credit_cost_are_fixed():
-    assert chat.PRIMARY_MODEL_KEY == "gemini-4-hydrogen"
+    assert chat.PRIMARY_MODEL_KEY == "gemini-helium"
     # 보조 호출은 하루 500회인 Flash-Lite 만 쓴다.  하루 20회짜리는 답변 몫이다.
     assert chat.UTILITY_MODEL_CHAIN == ("gemini-3.5-flash-lite",)
     # Hydrogen 은 thinking_level "minimal" 을 400 으로 거절한다.
@@ -40,7 +42,9 @@ def test_chat_routing_and_credit_cost_are_fixed():
     assert chat.ROUTING_MODEL_KEYS == chat.MODEL_CHAIN
     # Hydrogen 은 high 로 첫 글자까지 43초가 걸려 45초 기한에 닿아서 low 로 쓴다.
     assert chat.MODEL_CONFIG["gemini-4-hydrogen"]["thinking_level"] == "low"
-    assert all(chat.MODEL_CONFIG[key]["thinking_level"] == "high" for key in chat.MODEL_CHAIN[1:])
+    # Helium 은 low 와 high 의 채점이 같았고 low 가 첫 글자까지 8초쯤 빨랐다.
+    assert chat.MODEL_CONFIG["gemini-helium"]["thinking_level"] == "low"
+    assert all(chat.MODEL_CONFIG[key]["thinking_level"] == "high" for key in chat.MODEL_CHAIN[2:])
     assert chat.CHAT_CREDIT_COST == 1
     assert all(chat.get_effective_credits(key) == 1 for key in chat.ROUTING_MODEL_KEYS)
 

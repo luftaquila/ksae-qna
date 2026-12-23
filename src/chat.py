@@ -60,7 +60,8 @@ PROMPT_VERSION = "2026-12-quality-v5"
 # 실제로 3.8 → 3.6 → 3.6 이었고, Flash 가 과부하면 셋이 같이 503 을 냈다.
 # 마지막 자리는 같은 Flash 가 아니라 Flash-Lite 다.  답의 질은 낮아도 오류보다 낫다.
 # 요청한 버전과 응답의 model_version 이 다르면 관리자 모델 화면에 표시된다.
-# 맨 앞은 Gemini 4 Hydrogen 이다.  Google 이 3.8 Flash 의 후속 기본 모델로 내놓았고
+# 맨 앞은 Gemini Helium 이다.  Google 이 2026-12-18 에 Hydrogen 의 후속으로 내놓았고 단가가 같다.
+# 그 다음은 Gemini 4 Hydrogen 이다.  Google 이 3.8 Flash 의 후속 기본 모델로 내놓았고
 # 단가는 3.8 Flash 의 2027 단가와 같다.  2026-12-12 에 3.8 Flash 는 503(high demand),
 # 3.6 Flash 는 무료 티어 일일 한도 20회 초과(429)였는데 Hydrogen 은 같은 키로 답했다.
 #
@@ -69,6 +70,7 @@ PROMPT_VERSION = "2026-12-quality-v5"
 # 하루 20회짜리는 답변에만 쓰고, 그 넷을 다 쓰면 Flash-Lite 로 간다.  3 Flash 는 preview 지만
 # 2026-12-12 에 다른 모델로 돌리지 않고 자기 이름으로 답했다.
 MODEL_CHAIN = (
+    "gemini-helium",
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
     "gemini-3.6-flash",
@@ -289,6 +291,18 @@ _CACHE_MAX = 100
 MAX_CHUNKS_PER_POST = 2
 
 MODEL_CONFIG = {
+    # AI Studio 가격표(2026-12-23 확인): $1.50/$7.50, 무료 티어 있음.
+    "gemini-helium": {
+        "provider": "gemini",
+        "model_id": "gemini-helium",
+        "label": "Gemini Helium",
+        "credits": 1,
+        # Q&A 4문항에서 low 와 high 의 채점이 문항마다 같았고(2026-12-23, 한 번씩), 첫 글자까지
+        # 중앙값은 low 4.3초(5회), high 12.8초(6회)였다.  입력은 2천~3천7백 토큰이었다.  1.4만
+        # 토큰짜리 연도 비교 질문으로는 재지 않았다.
+        "thinking_level": "low",
+        "pricing": {"input": 1.50, "output": 7.50, "thinking": 7.50},
+    },
     # AI Studio 가격표(2026-12-12 확인): $1.50/$7.50, 1M 컨텍스트 전 구간 같은 단가.
     "gemini-4-hydrogen": {
         "provider": "gemini",
