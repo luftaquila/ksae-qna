@@ -65,9 +65,9 @@ PROMPT_VERSION = "2026-12-quality-v5"
 # 단가는 3.8 Flash 의 2027 단가와 같다.  2026-12-12 에 3.8 Flash 는 503(high demand),
 # 3.6 Flash 는 무료 티어 일일 한도 20회 초과(429)였는데 Hydrogen 은 같은 키로 답했다.
 #
-# 무료 티어에서 먼저 닿는 한도는 모델별 일일 요청 수다(2026-12-12 AI Studio): Hydrogen·3.8·3.6·
-# 3 Flash 는 하루 20회, 3.5 Flash-Lite 는 500회.  분당 입력 토큰(25만)은 1%도 쓰지 않았다.  그래서
-# 하루 20회짜리는 답변에만 쓰고, 그 넷을 다 쓰면 Flash-Lite 로 간다.  3 Flash 는 preview 지만
+# 무료 티어에서 먼저 닿는 한도는 모델별 일일 요청 수다(2026-12-12 AI Studio, Helium 은 2026-12-23
+# 429 응답): Helium·Hydrogen·3.8·3.6·3 Flash 는 하루 20회, 3.5 Flash-Lite 는 500회.  분당 입력 토큰(25만)은 1%도 쓰지 않았다.  그래서
+# 하루 20회짜리는 답변에만 쓰고, 그 다섯을 다 쓰면 Flash-Lite 로 간다.  3 Flash 는 preview 지만
 # 2026-12-12 에 다른 모델로 돌리지 않고 자기 이름으로 답했다.
 MODEL_CHAIN = (
     "gemini-helium",
